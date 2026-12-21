@@ -2016,4 +2016,276 @@ fn query_json_escapes_titles() {
     let depth = j.chars().fold(0i32, |d, c| d + match c { '{' | '[' => 1, '}' | ']' => -1, _ => 0 });
     assert_eq!(depth, 0);
     assert!(!j.trim_end().chars().any(|c| (c as u32) < 0x20));
+    assert_valid_json(&j);
+    assert_valid_json(&j2);
+}
+
+/// Strict RFC 8259 JSON syntax validator for tests (no external crate needed).
+fn assert_valid_json(input: &str) {
+    struct P<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl<'a> P<'a> {
+        fn ws(&mut self) {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+                self.i += 1;
+            }
+        }
+        fn peek(&self) -> Option<u8> {
+            self.b.get(self.i).copied()
+        }
+        fn val(&mut self) -> Result<(), String> {
+            self.ws();
+            match self.peek() {
+                Some(b'{') => self.obj(),
+                Some(b'[') => self.arr(),
+                Some(b'"') => self.str(),
+                Some(b't') => self.lit(b"true"),
+                Some(b'f') => self.lit(b"false"),
+                Some(b'n') => self.lit(b"null"),
+                Some(b'-' | b'0'..=b'9') => self.num(),
+                other => Err(format!("unexpected {other:?} at {}", self.i)),
+            }
+        }
+        fn lit(&mut self, s: &[u8]) -> Result<(), String> {
+            if self.b[self.i..].starts_with(s) {
+                self.i += s.len();
+                Ok(())
+            } else {
+                Err(format!("expected {:?} at {}", std::str::from_utf8(s), self.i))
+            }
+        }
+        fn str(&mut self) -> Result<(), String> {
+            self.i += 1; // '"'
+            while self.i < self.b.len() {
+                match self.b[self.i] {
+                    b'"' => {
+                        self.i += 1;
+                        return Ok(());
+                    }
+                    b'\\' => {
+                        self.i += 1;
+                        match self.peek() {
+                            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                                self.i += 1;
+                            }
+                            Some(b'u') => {
+                                self.i += 1;
+                                for _ in 0..4 {
+                                    match self.peek() {
+                                        Some(c) if c.is_ascii_hexdigit() => self.i += 1,
+                                        _ => return Err(format!("bad \\u escape at {}", self.i)),
+                                    }
+                                }
+                            }
+                            _ => return Err(format!("bad escape at {}", self.i)),
+                        }
+                    }
+                    c if c < 0x20 => return Err(format!("raw control byte {c:#x} at {}", self.i)),
+                    _ => self.i += 1,
+                }
+            }
+            Err("unterminated string".into())
+        }
+        fn num(&mut self) -> Result<(), String> {
+            if self.peek() == Some(b'-') {
+                self.i += 1;
+            }
+            match self.peek() {
+                Some(b'0') => self.i += 1,
+                Some(b'1'..=b'9') => {
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.i += 1;
+                    }
+                }
+                _ => return Err(format!("bad number at {}", self.i)),
+            }
+            if self.peek() == Some(b'.') {
+                self.i += 1;
+                if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    return Err(format!("missing fraction digits at {}", self.i));
+                }
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.i += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.i += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.i += 1;
+                }
+                if !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    return Err(format!("missing exponent digits at {}", self.i));
+                }
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.i += 1;
+                }
+            }
+            Ok(())
+        }
+        fn arr(&mut self) -> Result<(), String> {
+            self.i += 1; // '['
+            self.ws();
+            if self.peek() == Some(b']') {
+                self.i += 1;
+                return Ok(());
+            }
+            loop {
+                self.val()?;
+                self.ws();
+                match self.peek() {
+                    Some(b',') => self.i += 1,
+                    Some(b']') => {
+                        self.i += 1;
+                        return Ok(());
+                    }
+                    other => return Err(format!("expected ',' or ']', got {other:?} at {}", self.i)),
+                }
+            }
+        }
+        fn obj(&mut self) -> Result<(), String> {
+            self.i += 1; // '{'
+            self.ws();
+            if self.peek() == Some(b'}') {
+                self.i += 1;
+                return Ok(());
+            }
+            loop {
+                self.ws();
+                if self.peek() != Some(b'"') {
+                    return Err(format!("expected key string at {}", self.i));
+                }
+                self.str()?;
+                self.ws();
+                if self.peek() != Some(b':') {
+                    return Err(format!("expected ':' at {}", self.i));
+                }
+                self.i += 1;
+                self.val()?;
+                self.ws();
+                match self.peek() {
+                    Some(b',') => self.i += 1,
+                    Some(b'}') => {
+                        self.i += 1;
+                        return Ok(());
+                    }
+                    other => return Err(format!("expected ',' or '}}', got {other:?} at {}", self.i)),
+                }
+            }
+        }
+    }
+    let mut p = P { b: input.as_bytes(), i: 0 };
+    if let Err(e) = p.val() {
+        panic!("invalid JSON ({e}):\n{input}");
+    }
+    p.ws();
+    assert_eq!(p.i, p.b.len(), "trailing bytes at {}:\n{input}", p.i);
+}
+
+#[test]
+fn signature_covers_displays_workspaces_above_limit_and_reuse() {
+    let mut c = cfg();
+    c.workspaces = 5;
+    let mut s = Sim::new(c);
+    let a = s.open("Term\tApp\nName");
+    s.run(0.3);
+
+    // reusable buffer matches signature() and cleans app tabs/newlines identically to listing()
+    let mut buf = String::from("stale");
+    s.model.write_signature(&mut buf);
+    assert_eq!(buf, s.model.signature());
+    assert!(buf.contains("window\t100\tTerm App Name\t\n"), "{buf}");
+    assert!(s.model.listing().contains("window\t100\tTerm App Name\t"), "{}", s.model.listing());
+
+    // workspace above configured count: switching to empty 7 and back both change signature
+    let before = s.model.signature();
+    s.cmd("workspace 7").unwrap();
+    s.run(0.2);
+    let on_7 = s.model.signature();
+    assert_ne!(on_7, before);
+    assert!(on_7.contains("workspace\t7\t1\t1\t"), "{on_7}");
+    s.cmd("workspace 1").unwrap();
+    s.run(0.2);
+    assert_eq!(s.model.signature(), before);
+
+    // sending a window silently past the configured count changes signature; closing drops it back
+    s.focused = Some(a);
+    s.cmd("send 7").unwrap();
+    s.run(0.3);
+    let sent_7 = s.model.signature();
+    assert_ne!(sent_7, before);
+    assert!(sent_7.contains("workspace\t7\t0\t0\t"), "{sent_7}");
+    s.close(a);
+    s.run(0.3);
+    assert!(!s.model.signature().contains("workspace\t7\t"));
+
+    // second display added, focused, and removed all change signature
+    let one_mon = s.model.signature();
+    let ext = Monitor {
+        id: 2,
+        frame: rect(1440.0, 0.0, 1920.0, 1080.0),
+        visible: rect(1440.0, 25.0, 1920.0, 1055.0),
+    };
+    s.monitors.push(ext);
+    s.run(0.2);
+    let two_mon = s.model.signature();
+    assert_ne!(two_mon, one_mon);
+    assert!(two_mon.contains("workspace\t2\t0\t1\t"), "{two_mon}");
+    s.cmd("workspace 2").unwrap();
+    s.run(0.2);
+    let active_ext = s.model.signature();
+    assert_ne!(active_ext, two_mon);
+    assert!(active_ext.contains("workspace\t2\t1\t1\t"), "{active_ext}");
+    s.monitors.pop();
+    s.run(0.2);
+    let back_one = s.model.signature();
+    assert_ne!(back_one, active_ext);
+    assert!(back_one.contains("workspace\t2\t0\t0\t"), "{back_one}");
+}
+
+#[test]
+fn query_json_edge_cases_and_consistency() {
+    // 1. Fresh model with no displays and no windows: valid JSON, empty lists, no panic
+    let empty = Model::new(cfg());
+    let j_empty = empty.json();
+    assert_valid_json(&j_empty);
+    assert!(j_empty.contains(r#""active_workspace":1,"focused":null,"displays":[]"#), "{j_empty}");
+    assert!(j_empty.contains(r#""workspace":1,"active":true,"display":null,"layout":"dwindle","windows":[]"#), "{j_empty}");
+
+    // 2. Two displays (one at negative x), special chars in app & title, -0.0 / -0.4 / -inf / NaN
+    let left = Monitor {
+        id: 2,
+        frame: rect(-1440.0, 0.0, 1440.0, 900.0),
+        visible: rect(-1440.0, 25.0, 1440.0, 875.0),
+    };
+    let mut s = Sim::with_monitors(cfg(), vec![mbp(), left]);
+    let a = s.open("App\"\\\x08\x0c\u{0}🚀");
+    s.win_mut(a).unwrap().title = "日本語\x1f\x7f\r\n\t\"\\".into();
+    s.run(0.4);
+    let b = s.open("FloatApp");
+    s.run(0.4);
+    s.focused = Some(b);
+    s.cmd("float").unwrap();
+    s.cmd("send 7").unwrap();
+    s.run(0.4);
+
+    // nonsense and negative-zero coordinates
+    s.model.wins.get_mut(&a).unwrap().bounds = rect(-0.0, -0.4, f64::NEG_INFINITY, f64::NAN);
+    let j = s.model.json();
+    assert_valid_json(&j);
+    assert!(!j.contains("-0"), "unexpected negative zero in JSON:\n{j}");
+    assert!(!j.contains("NaN") && !j.contains("inf"), "{j}");
+    assert!(j.contains(r#""x":0,"y":0,"w":0,"h":0"#), "{j}");
+    assert!(j.contains(r#""x":-1440"#), "{j}");
+    assert!(j.contains(r#""app":"App\"\\\u0008\u000c\u0000🚀""#), "{j}");
+    assert!(j.contains(r#""workspace":7,"active":false,"display":null"#), "{j}");
+    assert!(j.contains(r#""floating":true,"hidden":true"#), "{j}");
+    assert!(j.contains(&format!(r#""focused":{a}"#)), "{j}");
+
+    // 3. Invalid arguments to `query` return an error instead of silently dumping text
+    assert!(s.cmd("query -j").is_err());
+    assert!(s.cmd("query --jsno").is_err());
+    assert!(s.cmd("query --json extra").is_err());
+    assert_valid_json(&s.cmd("query --json").unwrap());
 }

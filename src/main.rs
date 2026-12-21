@@ -44,8 +44,9 @@ struct Daemon {
     busy_until: f64,
     saved: String,
     /// What indicators show (`tessel workspaces` without window titles); the change
-    /// notification is posted when it changes.
+    /// notification is posted when it changes. `listed_buf` is reused each pass.
     listed: String,
+    listed_buf: String,
     ffm_last: Option<layout::Wid>,
     /// A workspace switch being timed: (target, when the key was pressed or the command came).
     timing: Option<(usize, f64)>,
@@ -165,9 +166,9 @@ impl Daemon {
                 self.saved = state;
             }
         }
-        let listed = self.model.signature();
-        if listed != self.listed {
-            self.listed = listed;
+        self.model.write_signature(&mut self.listed_buf);
+        if self.listed_buf != self.listed {
+            std::mem::swap(&mut self.listed, &mut self.listed_buf);
             platform::notify_changed();
         }
         // next safety-net pass
@@ -646,6 +647,7 @@ fn daemon() {
             busy_until: ax::now() + 3.0,
             saved: String::new(),
             listed: String::new(),
+            listed_buf: String::new(),
             ffm_last: None,
             timing: None,
             cfg_stamp: config_stamp(),

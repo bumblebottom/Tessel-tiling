@@ -1699,8 +1699,11 @@ impl Model {
                 self.focus_window(w);
                 Ok(String::new())
             }
-            "query" if args.get(1) == Some(&"--json") => Ok(self.json()),
-            "query" => Ok(self.dump()),
+            "query" => match &args[1..] {
+                [] => Ok(self.dump()),
+                ["--json"] => Ok(self.json()),
+                _ => Err("query: unknown argument (expected --json)".into()),
+            },
             "workspaces" | "desktops" => Ok(self.listing()),
             _ => Err(format!("unknown command {cmd:?}")),
         }
@@ -1708,18 +1711,7 @@ impl Model {
 
     fn parse_ws(&self, a: &str) -> Result<usize, String> {
         let cur = self.active_ws();
-        let max = self
-            .cfg
-            .workspaces
-            .max(self.shown.values().copied().max().unwrap_or(1))
-            .max(
-                self.wss
-                    .keys()
-                    .copied()
-                    .filter(|&n| self.ws_has_windows(n))
-                    .max()
-                    .unwrap_or(1),
-            );
+        let max = self.listed_max();
         match a {
             "next" | "e+1" | "+1" => Ok(if cur >= max { 1 } else { cur + 1 }),
             "prev" | "e-1" | "-1" => Ok(if cur <= 1 { max } else { cur - 1 }),
@@ -1730,10 +1722,6 @@ impl Model {
                 .filter(|n| (1..=99).contains(n))
                 .ok_or_else(|| format!("bad workspace {a:?}")),
         }
-    }
-
-    fn ws_has_windows(&self, n: usize) -> bool {
-        self.wins.values().any(|w| w.ws == n)
     }
 
     fn set_layout(&mut self, ws: usize, new: LayoutKind) {
@@ -2121,54 +2109,81 @@ impl Model {
 
     /// What menu bar indicators show, without window titles: tessel posts its change
     /// notification when this changes (a title changing, e.g. a browser tab, isn't one).
+    /// Writes into `out` so the daemon's main loop can reuse its buffer.
+    pub fn write_signature(&self, out: &mut String) {
+        self.write_listing(false, out);
+    }
+
+    #[cfg(test)]
     pub fn signature(&self) -> String {
-        self.listing_with(false)
+        let mut out = String::new();
+        self.write_signature(&mut out);
+        out
     }
 
     /// The highest workspace number to list: the configured count, or more if one with
     /// windows (or a shown one) is higher.
     fn listed_max(&self) -> usize {
-        self
-            .cfg
+        self.cfg
             .workspaces
             .max(self.shown.values().copied().max().unwrap_or(1))
-            .max(
-                self.wss
-                    .keys()
-                    .copied()
-                    .filter(|&n| self.ws_has_windows(n))
-                    .max()
-                    .unwrap_or(1),
-            )
+            .max(self.wins.values().map(|w| w.ws).max().unwrap_or(1))
+    }
+
+    fn write_clean(out: &mut String, s: &str) {
+        if !s.contains(['\t', '\n', '\r']) {
+            out.push_str(s);
+            return;
+        }
+        for c in s.chars() {
+            out.push(match c {
+                '\t' | '\n' | '\r' => ' ',
+                _ => c,
+            });
+        }
+    }
+
+    pub fn write_listing(&self, titles: bool, out: &mut String) {
+        use std::fmt::Write;
+        out.clear();
+        let max = self.listed_max();
+        let active = self.active_ws();
+        let mut by_ws: Vec<(usize, Wid)> = self.wins.iter().map(|(&w, x)| (x.ws, w)).collect();
+        by_ws.sort_unstable();
+        let mut i = 0;
+        for n in 1..=max {
+            let layout = self
+                .wss
+                .get(&n)
+                .map_or(self.cfg.initial_layout(n), |w| w.layout)
+                .name();
+            let _ = writeln!(
+                out,
+                "workspace\t{n}\t{}\t{}\t{layout}",
+                u8::from(n == active),
+                u8::from(self.monitor_showing(n).is_some()),
+            );
+            while i < by_ws.len() && by_ws[i].0 < n {
+                i += 1;
+            }
+            while i < by_ws.len() && by_ws[i].0 == n {
+                let w = by_ws[i].1;
+                let x = &self.wins[&w];
+                let _ = write!(out, "window\t{w}\t");
+                Self::write_clean(out, &x.app);
+                out.push('\t');
+                if titles {
+                    Self::write_clean(out, &x.title);
+                }
+                out.push('\n');
+                i += 1;
+            }
+        }
     }
 
     pub fn listing_with(&self, titles: bool) -> String {
-        let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let active = self.active_ws();
         let mut out = String::new();
-        for n in 1..=self.listed_max() {
-            out += &format!(
-                "workspace\t{n}\t{}\t{}\t{}\n",
-                u8::from(n == active),
-                u8::from(self.monitor_showing(n).is_some()),
-                self.wss
-                    .get(&n)
-                    .map_or(self.cfg.initial_layout(n), |w| w.layout)
-                    .name()
-            );
-            let mut ids: Vec<&Wid> = self
-                .wins
-                .iter()
-                .filter(|(_, x)| x.ws == n)
-                .map(|(w, _)| w)
-                .collect();
-            ids.sort();
-            for w in ids {
-                let x = &self.wins[w];
-                let title = if titles { clean(&x.title) } else { String::new() };
-                out += &format!("window\t{w}\t{}\t{title}\n", clean(&x.app));
-            }
-        }
+        self.write_listing(titles, &mut out);
         out
     }
 
@@ -2191,8 +2206,11 @@ impl Model {
             o.push('"');
             o
         }
-        // JSON has no NaN or infinity: an app reporting one gets 0
-        let num = |v: f64| if v.is_finite() { v } else { 0.0 };
+        // JSON has no NaN or infinity: an app reporting one gets 0; also avoid "-0"
+        let num = |v: f64| {
+            let v = if v.is_finite() { v.round_ties_even() } else { 0.0 };
+            if v == 0.0 { 0.0 } else { v }
+        };
         let rect = |r: Rect| {
             format!(
                 r#"{{"x":{:.0},"y":{:.0},"w":{:.0},"h":{:.0}}}"#,
