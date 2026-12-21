@@ -217,6 +217,7 @@ extern "C" {
 extern "C" {
     pub static kCGWindowOwnerName: CFStringRef;
     pub static kCGWindowLayer: CFStringRef;
+    pub static kCGWindowNumber: CFStringRef;
     pub static kCGWindowAlpha: CFStringRef;
 
     pub fn CGWindowListCopyWindowInfo(option: u32, rel: CGWindowID) -> CFArrayRef;

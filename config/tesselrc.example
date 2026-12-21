@@ -12,6 +12,7 @@ layout dwindle             # new workspaces: dwindle | stack | float
 # ---- mouse ----
 mouse_modifier alt         # alt+drag moves a window, alt+right-drag resizes it (off to disable)
 focus_follows_mouse off    # on: focus (without raising) the window under the pointer
+floats_on_top on           # floating windows stay above tiles
 
 # ---- floating windows (app / title regex, "!" negates) ----
 float app ^System Settings$

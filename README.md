@@ -110,6 +110,9 @@ tessel rescue                      # no daemon needed: bring parked windows back
 - `stack` shows every window full size; `float` leaves a workspace's windows alone.
 - Dialogs, sheets and windows matching `float` rules float. Windows that can't be
   resized (Calculator, About boxes) always float.
+- Floating windows stay above tiles: when you click or switch to a tile that covers one,
+  tessel brings the floating window back in front and the tile keeps the keyboard.
+  `floats_on_top off` turns this off.
 - Directional focus moves between tiles and reaches floating windows only when no tile
   lies in that direction.
 - Switching to a window on a hidden workspace (Cmd+Tab, the Dock) takes you to that
@@ -132,6 +135,7 @@ float app ^Calculator$         # float rules: app / title regex, "!" negates
 float title (Settings|Preferences)$
 mouse_modifier alt             # alt+drag moves, alt+right-drag resizes (off to disable)
 focus_follows_mouse off
+floats_on_top on               # floating windows stay above tiles
 hide_corner auto               # where hidden windows park: auto | left | right
 on_workspace_change <shell command>
 ```

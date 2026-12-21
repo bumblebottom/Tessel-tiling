@@ -13,6 +13,7 @@
 //!   on_workspace_change <shell command>   # alias: on_space_change
 //!   mouse_modifier alt        # alt+drag moves, alt+right-drag resizes (off to disable)
 //!   focus_follows_mouse on    # focus (without raising) the window under the pointer
+//!   floats_on_top off         # let tiles cover floating windows (default: on)
 //!   hide_corner auto          # where hidden workspaces park windows: auto | left | right
 //!   bind alt-h focus west     # keyboard shortcut (see keys.rs: exec / key / app)
 use regex_lite::Regex;
@@ -106,6 +107,8 @@ pub struct Config {
     pub on_workspace_change: Option<String>,
     pub mouse_modifier: u64,
     pub focus_follows_mouse: bool,
+    /// Floating windows stay above tiles (raised again when a tile covers one).
+    pub floats_on_top: bool,
     pub hide_corner: Corner,
     /// Keyboard shortcuts (`bind`), in file order.
     pub binds: Vec<crate::keys::Bind>,
@@ -124,6 +127,7 @@ impl Default for Config {
             on_workspace_change: None,
             mouse_modifier: 0,
             focus_follows_mouse: false,
+            floats_on_top: true,
             hide_corner: Corner::Auto,
             binds: vec![],
         }
@@ -255,6 +259,11 @@ impl Config {
                     "on" | "autofocus" | "true" => c.focus_follows_mouse = true,
                     "off" | "false" => c.focus_follows_mouse = false,
                     _ => err("focus_follows_mouse: on|off".into()),
+                },
+                "floats_on_top" => match rest {
+                    "on" | "true" => c.floats_on_top = true,
+                    "off" | "false" => c.floats_on_top = false,
+                    _ => err("floats_on_top: on|off".into()),
                 },
                 "bind" => match crate::keys::parse_bind(rest) {
                     Ok(b) => {

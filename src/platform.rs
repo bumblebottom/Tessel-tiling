@@ -74,6 +74,9 @@ enum Job {
         seq: u64,
     },
     Raise(Cf),
+    /// Activate the app and raise the window (in that order: together they put it in
+    /// front of other apps' windows), then give focus back (pid, window) unraised.
+    Lift(Wid, Cf, Option<(i32, Wid)>),
     Close(Cf),
     Title(Wid, Cf),
 }
@@ -185,6 +188,11 @@ fn worker(pid: i32, rx: Receiver<Job>) {
                 Job::Raise(el) => {
                     if !ax::is_slow(pid) {
                         ax::perform(&el, "AXRaise");
+                    }
+                }
+                Job::Lift(wid, el, back) => {
+                    if !ax::is_slow(pid) {
+                        sky::lift(pid, wid, &el, back);
                     }
                 }
                 Job::Close(el) => {
@@ -337,6 +345,9 @@ pub struct Platform {
     gone: HashMap<Wid, f64>,
     /// Frames handed to a worker and not applied yet: window -> latest sequence number.
     inflight: HashMap<Wid, u64>,
+    /// When each in-flight frame was sent, and how long landed ones took (timing log).
+    sent_at: HashMap<Wid, f64>,
+    pub landed: Vec<(Wid, f64)>,
     seq: u64,
     /// Testing: manage only this app's windows and never touch focus elsewhere
     /// (TESSEL_SANDBOX_PID), so a dev daemon can run next to the real setup.
@@ -360,6 +371,8 @@ impl Platform {
             last_prune: 0.0,
             callback,
             inflight: HashMap::new(),
+            sent_at: HashMap::new(),
+            landed: vec![],
             seq: 0,
             gone: HashMap::new(),
             sandbox: std::env::var("TESSEL_SANDBOX_PID")
@@ -515,6 +528,11 @@ impl Platform {
                 Msg::Applied(w, seq) => {
                     if self.inflight.get(&w) == Some(&seq) {
                         self.inflight.remove(&w);
+                        if let Some(t) = self.sent_at.remove(&w) {
+                            if self.landed.len() < 256 {
+                                self.landed.push((w, ax::now() - t));
+                            }
+                        }
                     }
                 }
                 Msg::Title(w, title) => {
@@ -757,12 +775,22 @@ impl Platform {
         }
     }
 
+    pub fn frames_in_flight(&self) -> bool {
+        !self.inflight.is_empty()
+    }
+
     /// Carry out the model's effects. Never blocks on an app.
     pub fn apply(&mut self, fx: Vec<Effect>) {
         for e in fx {
             if let Some(sb) = self.sandbox {
                 // never take focus from the user while testing; record it instead
                 match e {
+                    Effect::Lift { wid, pid, .. } if pid == sb => {
+                        if let Some(el) = self.wins.get(&wid).map(|x| x.el.clone()) {
+                            self.send(pid, Job::Raise(el));
+                        }
+                        continue;
+                    }
                     Effect::Focus { wid, pid } | Effect::FocusNoRaise { wid, pid } if pid == sb => {
                         self.focused = Some(wid);
                         if let Some(el) = self.wins.get(&wid).map(|x| x.el.clone()) {
@@ -772,6 +800,7 @@ impl Platform {
                     }
                     Effect::Focus { .. }
                     | Effect::FocusNoRaise { .. }
+                    | Effect::Lift { .. }
                     | Effect::FocusNothing
                     | Effect::Hook(_) => {
                         if matches!(e, Effect::FocusNothing) {
@@ -815,6 +844,7 @@ impl Platform {
                         },
                     ) {
                         self.inflight.insert(wid, seq);
+                        self.sent_at.entry(wid).or_insert_with(ax::now);
                     }
                 }
                 Effect::Focus { wid, pid } => {
@@ -836,6 +866,18 @@ impl Platform {
                     if let Some(el) = self.wins.get(&wid).map(|x| x.el.clone()) {
                         self.send(pid, Job::Raise(el));
                     }
+                }
+                Effect::Lift { wid, pid, back } => {
+                    if sky::popup_open() {
+                        continue; // a menu is open: activating another app would close it
+                    }
+                    // on the app's worker: it waits for the app, never the main loop
+                    let back = back.map(|(bw, bpid)| (bpid, bw));
+                    if let Some(el) = self.wins.get(&wid).map(|x| x.el.clone()) {
+                        self.send(pid, Job::Lift(wid, el, back));
+                    }
+                    self.focused = Some(back.map_or(wid, |b| b.1));
+                    self.focus_dirty = true;
                 }
                 Effect::Close { wid, pid } => {
                     if let Some(el) = self.wins.get(&wid).map(|x| x.el.clone()) {

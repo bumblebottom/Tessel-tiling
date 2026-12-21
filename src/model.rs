@@ -123,6 +123,13 @@ pub enum Effect {
         wid: Wid,
         pid: i32,
     },
+    /// Bring a window of another app in front (a raise alone only reorders an app's own
+    /// windows), then give keyboard focus back to `back` without raising it.
+    Lift {
+        wid: Wid,
+        pid: i32,
+        back: Option<(Wid, i32)>,
+    },
     Close {
         wid: Wid,
         pid: i32,
@@ -255,6 +262,11 @@ pub struct Model {
     pub prev_ws: Option<usize>,
     effects: Vec<Effect>,
     focus_effect: Option<Effect>,
+    /// Windows front to back, from the last snapshot.
+    zorder: Vec<Wid>,
+    /// Floating windows raised back above tiles: (last raise, raises in a row). An app
+    /// that won't stay raised is left alone for a while instead of being fought.
+    float_raises: HashMap<Wid, (f64, u32)>,
     pub now: f64,
     started: bool,
     last_active_ws: Option<usize>,
@@ -303,6 +315,8 @@ impl Model {
             prev_ws: None,
             effects: vec![],
             focus_effect: None,
+            zorder: vec![],
+            float_raises: HashMap::new(),
             now: 0.0,
             started: false,
             last_active_ws: None,
@@ -609,6 +623,8 @@ impl Model {
     /// Take in a snapshot: windows that came and went, focus, drops.
     fn ingest(&mut self, s: &Snapshot) {
         self.now = s.now;
+        self.zorder.clear();
+        self.zorder.extend(s.windows.iter().map(|w| w.wid));
         self.sync_monitors(&s.monitors);
         let present: HashSet<Wid> = s.windows.iter().map(|w| w.wid).collect();
         let pending: HashSet<Wid> = s.pending.iter().copied().collect();
@@ -1403,10 +1419,75 @@ impl Model {
             }
         }
         self.last_active_ws = Some(active);
+        if self.focus_effect.is_none() && !mouse_down {
+            self.keep_floats_on_top();
+        }
         if let Some(f) = self.focus_effect.take() {
             self.effects.push(f);
         }
         std::mem::take(&mut self.effects)
+    }
+
+    /// Floating windows stay above tiles (Hyprland). macOS has no "always on top" for
+    /// other apps' windows, so a floating window a tile came in front of (a click,
+    /// Cmd-Tab, a focus command) is raised again: without focusing it, so the tile
+    /// keeps the keyboard.
+    fn keep_floats_on_top(&mut self) {
+        if !self.cfg.floats_on_top {
+            return;
+        }
+        let now = self.now;
+        self.float_raises
+            .retain(|w, (t, _)| now - *t < 60.0 && self.wins.contains_key(w));
+        let visible = |m: &Model, w: Wid| {
+            m.wins.get(&w).is_some_and(|x| {
+                !x.hidden && x.goal.is_none_or(|g| g.kind == GoalKind::Tile) && x.sent.is_none_or(|(_, t)| now - t > 0.3)
+                    && m.monitor_showing(x.ws).is_some()
+            })
+        };
+        let mut raise = vec![];
+        for (i, &f) in self.zorder.iter().enumerate() {
+            if self.is_laid_out(f) || !visible(self, f) || !self.wins[&f].floating {
+                continue;
+            }
+            let fb = self.wins[&f].bounds;
+            let covered = self.zorder[..i].iter().any(|&t| {
+                self.is_laid_out(t) && visible(self, t) && self.wins[&t].bounds.overlap_area(&fb) > 100.0
+            });
+            if !covered {
+                continue;
+            }
+            let (last, n) = self.float_raises.get(&f).copied().unwrap_or((f64::MIN, 0));
+            if now - last < 1.0 {
+                continue; // the last lift may not have shown up yet (it takes ~0.3 s)
+            }
+            // raised again and again within seconds: the app (or the user) keeps
+            // putting it back; leave it for a minute
+            let n = if now - last < 4.0 { n + 1 } else { 1 };
+            if n > 5 {
+                if n == 6 {
+                    self.log.push(format!(
+                        "window {f} ({}) won't stay above the tiles; leaving it for a minute",
+                        self.wins[&f].app
+                    ));
+                    self.float_raises.insert(f, (now + 57.0, n));
+                }
+                continue;
+            }
+            self.float_raises.insert(f, (now, n));
+            raise.push(f);
+        }
+        // back to front, so floating windows keep their order among themselves; focus
+        // goes back to where it was after the last one
+        let back = self
+            .observed_focus
+            .and_then(|w| self.wins.get(&w).map(|x| (w, x.pid)));
+        let n = raise.len();
+        for (k, f) in raise.into_iter().rev().enumerate() {
+            let pid = self.wins[&f].pid;
+            let back = back.filter(|_| k + 1 == n);
+            self.effects.push(Effect::Lift { wid: f, pid, back });
+        }
     }
 
     /// One pass: take in the snapshot and say what to do.

@@ -45,6 +45,10 @@ struct Daemon {
     /// What indicators show (`tessel workspaces`); posted when it changes.
     listed: String,
     ffm_last: Option<layout::Wid>,
+    /// When the key behind the command being run was pressed.
+    key_at: Option<f64>,
+    /// A workspace switch being timed: (target, when the key was pressed or the command came).
+    timing: Option<(usize, f64)>,
 }
 
 thread_local! {
@@ -58,7 +62,7 @@ static QUIT: AtomicBool = AtomicBool::new(false);
 type Request = (String, Sender<Result<String, String>>);
 static INBOX: Mutex<Vec<Request>> = Mutex::new(Vec::new());
 /// Tessel commands from keyboard shortcuts (no one waits for a reply).
-static KEYQ: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static KEYQ: Mutex<Vec<(String, f64)>> = Mutex::new(Vec::new());
 /// Titles to refresh (AXTitleChanged), from the observer callback.
 static TITLES: Mutex<Vec<layout::Wid>> = Mutex::new(Vec::new());
 
@@ -121,6 +125,7 @@ impl Daemon {
             log(l);
         }
         self.plat.apply(fx);
+        self.report_timing();
         let state = self.model.serialize();
         if state != self.saved {
             let path = state_path();
@@ -217,12 +222,53 @@ impl Daemon {
             }
             _ => {}
         }
+        let started = self.key_at.take().unwrap_or_else(ax::now);
+        if args.first() == Some(&"workspace") {
+            self.plat.landed.clear();
+        }
         // the focused window as of now (a hotkey right after a click must act on it)
         self.plat.focus_dirty = true;
         let snap = self.plat.snapshot();
+        let before = self.model.active_ws();
         let (res, fx) = self.model.command(&snap, &args, target);
+        let after = self.model.active_ws();
+        if args.first() == Some(&"workspace") && after != before {
+            self.timing = Some((after, started));
+        }
         self.after(fx, &snap);
         res
+    }
+
+    /// Log a slow workspace switch: from the key press (or command) until the last window
+    /// landed, and the slowest window.
+    fn report_timing(&mut self) {
+        let Some((ws, t0)) = self.timing else {
+            self.plat.landed.clear();
+            return;
+        };
+        let now = ax::now();
+        if self.plat.frames_in_flight() && now - t0 < 5.0 {
+            return;
+        }
+        self.timing = None;
+        if now - t0 < 0.25 {
+            self.plat.landed.clear();
+            return; // only slow switches are worth a log line
+        }
+        let landed = std::mem::take(&mut self.plat.landed);
+        let slowest = landed
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(w, t)| {
+                let app = self.model.wins.get(w).map_or("?", |x| x.app.as_str());
+                format!(", slowest {app} {:.0} ms", t * 1000.0)
+            })
+            .unwrap_or_default();
+        log(format!(
+            "slow workspace switch to {ws}: {:.0} ms, {} window moves{slowest}",
+            (now - t0) * 1000.0,
+            landed.len()
+        ));
     }
 
     /// Focus follows mouse (debounced pointer position).
@@ -344,7 +390,7 @@ fn key_command(line: String) {
     let mut q = KEYQ.lock().unwrap();
     // a stalled main loop must not run a long backlog of held-key repeats later
     if q.len() < 16 {
-        q.push(line);
+        q.push((line, ax::now()));
     }
     drop(q);
     wake_main();
@@ -381,7 +427,8 @@ extern "C" fn inbox(_info: *mut c_void) {
         return;
     }
     with_d(|d| {
-        for line in keyed {
+        for (line, at) in keyed {
+            d.key_at = Some(at);
             if let Err(e) = d.command(&line) {
                 log(format!("key: {line}: {e}"));
             }
@@ -533,6 +580,8 @@ fn daemon() {
             saved: String::new(),
             listed: String::new(),
             ffm_last: None,
+            key_at: None,
+            timing: None,
         })
     });
     // Set up main-loop source and timers before starting taps / IPC server so no early wakeup is lost.

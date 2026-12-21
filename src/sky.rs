@@ -218,6 +218,42 @@ pub fn popup_open() -> bool {
     false
 }
 
+/// Is window `a` in front of window `b` (both on screen)?
+pub fn in_front_of(a: CGWindowID, b: CGWindowID) -> bool {
+    let opt = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
+    let Some(list) = Cf::own(unsafe { CGWindowListCopyWindowInfo(opt, 0) }) else {
+        return false;
+    };
+    for d in cf::array_items(list.0) {
+        let id = unsafe { cf::number_i64(cf::dict_get(d, kCGWindowNumber)) }.unwrap_or(-1);
+        if id == i64::from(a) {
+            return true;
+        }
+        if id == i64::from(b) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Bring `wid` (of app `pid`) in front of other apps' windows, then give keyboard focus
+/// back to `back` without raising it. An app orders its window front itself, shortly
+/// after it's activated and raised: focus goes back once that has happened (or after 300 ms).
+pub fn lift(pid: i32, wid: CGWindowID, el: &crate::cf::Cf, back: Option<(i32, CGWindowID)>) {
+    focus_window(pid, wid);
+    crate::ax::perform(el, "AXRaise");
+    let Some((bpid, bwid)) = back.filter(|b| b.1 != wid) else {
+        return;
+    };
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        if in_front_of(wid, bwid) {
+            break;
+        }
+    }
+    focus_without_raise(bpid, bwid, Some((pid, wid)));
+}
+
 /// Make an app frontmost without bringing any of its windows forward (an empty
 /// workspace: keys must not go to a window parked in a corner).
 pub fn activate_without_windows(pid: i32) {

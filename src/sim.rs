@@ -148,6 +148,10 @@ impl Sim {
                 }
                 Effect::FocusNoRaise { wid, .. } => self.focused = Some(wid),
                 Effect::Raise { wid, .. } => self.raise(wid),
+                Effect::Lift { wid, back, .. } => {
+                    self.raise(wid);
+                    self.focused = Some(back.map_or(wid, |b| b.0));
+                }
                 Effect::Close { wid, .. } => self.close(wid),
                 Effect::FocusNothing => {
                     self.nothing_focused += 1;
@@ -1783,4 +1787,78 @@ fn effect_rotate_mirror_balance_change_the_layout() {
         s.check(true);
         assert_ne!(frames_of(&s, &ws), resized, "{ctx}: balance did nothing");
     }
+}
+
+// ------------------------------------------------------------ floating windows on top
+
+/// Two tiles and a floating window over them; then the user clicks a tile (macOS
+/// focuses and raises it, covering the floating window).
+fn float_over_tiles(c: Config) -> (Sim, Wid, Wid) {
+    let mut s = Sim::new(c);
+    let a = s.open("a");
+    s.run(0.3);
+    let _b = s.open("b");
+    s.run(0.3);
+    let f = s.open("f");
+    s.run(0.3);
+    s.cmd("float").unwrap();
+    s.run(1.0);
+    s.check(true);
+    assert!(s.model.wins[&f].floating);
+    // the click: a comes to the front and takes focus
+    s.focused = Some(a);
+    s.raise(a);
+    (s, a, f)
+}
+
+#[test]
+fn floating_window_comes_back_above_a_clicked_tile() {
+    let (mut s, a, f) = float_over_tiles(cfg());
+    assert_eq!(s.wins[0].wid, a);
+    s.run(0.5);
+    assert_eq!(s.wins[0].wid, f, "floating window should be in front again");
+    assert_eq!(s.focused, Some(a), "the clicked tile keeps focus");
+    // and it stays put: no more raises once it's on top
+    let order: Vec<Wid> = s.wins.iter().map(|w| w.wid).collect();
+    s.run(2.0);
+    assert_eq!(s.wins.iter().map(|w| w.wid).collect::<Vec<_>>(), order);
+}
+
+#[test]
+fn floats_on_top_off_lets_tiles_cover_them() {
+    let c = Config { floats_on_top: false, ..cfg() };
+    let (mut s, a, _f) = float_over_tiles(c);
+    s.run(1.0);
+    assert_eq!(s.wins[0].wid, a);
+}
+
+#[test]
+fn floats_on_top_gives_up_on_a_window_that_keeps_getting_covered() {
+    let (mut s, a, f) = float_over_tiles(cfg());
+    // something keeps bringing the tile back to the front
+    let mut raised_back = 0;
+    for _ in 0..600 {
+        s.tick(0.02);
+        if s.wins[0].wid == f {
+            raised_back += 1;
+            s.raise(a);
+        }
+    }
+    // one lift a second would be 12; it gives up after a handful
+    assert!(raised_back <= 6, "kept fighting: {raised_back} lifts in 12 s");
+    assert!(s.model.log.iter().any(|l| l.contains("won't stay above")), "{:?}", s.model.log);
+}
+
+#[test]
+fn floating_window_off_to_the_side_is_left_alone() {
+    let (mut s, a, f) = float_over_tiles(cfg());
+    // move the floating window so no tile overlaps it... none can: tiles fill the
+    // screen. Instead hide it on another workspace: nothing to raise there.
+    s.focused = Some(f);
+    s.cmd("send 2").unwrap();
+    s.run(0.5);
+    s.focused = Some(a);
+    s.raise(a);
+    s.run(1.0);
+    assert_eq!(s.wins[0].wid, a);
 }
