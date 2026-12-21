@@ -64,7 +64,7 @@ pub fn space_windows(sid: u64) -> Vec<CGWindowID> {
             return out;
         };
         let count = CFArrayGetCount(list.0);
-        if count == 0 {
+        if count <= 0 {
             return out;
         }
         let Some(query) = Cf::own(SLSWindowQueryWindows(cid(), list.0, count as i32)) else {
@@ -109,39 +109,6 @@ pub fn window_pid(wid: CGWindowID) -> Option<i32> {
         }
         Some(pid)
     }
-}
-
-/// Per-window info from CGWindowList. One call for all windows.
-#[derive(Clone, Debug)]
-pub struct CgInfo {
-    pub layer: i64,
-    pub alpha: f64,
-    pub owner: String,
-}
-
-pub fn cg_windows(onscreen_only: bool) -> Vec<CgInfo> {
-    let opt = if onscreen_only {
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements
-    } else {
-        kCGWindowListOptionAll
-    };
-    let Some(list) = Cf::own(unsafe { CGWindowListCopyWindowInfo(opt, 0) }) else {
-        return vec![];
-    };
-    let mut out = vec![];
-    for d in cf::array_items(list.0) {
-        unsafe {
-            let layer = cf::number_i64(cf::dict_get(d, kCGWindowLayer)).unwrap_or(0);
-            let alpha = cf::number_f64(cf::dict_get(d, kCGWindowAlpha)).unwrap_or(1.0);
-            let owner = cf::to_string(cf::dict_get(d, kCGWindowOwnerName)).unwrap_or_default();
-            out.push(CgInfo {
-                layer,
-                alpha,
-                owner,
-            });
-        }
-    }
-    out
 }
 
 pub fn psn(pid: i32) -> Option<ProcessSerialNumber> {
@@ -228,9 +195,27 @@ pub fn focus_without_raise(pid: i32, wid: CGWindowID, current: Option<(i32, CGWi
 
 /// Is a menu (or other pop-up above normal windows) open? Focus must not move then.
 pub fn popup_open() -> bool {
-    cg_windows(true)
-        .iter()
-        .any(|w| w.layer >= 101 && w.layer < 1000 && w.alpha > 0.0 && w.owner != "Window Server")
+    let opt = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
+    let Some(list) = Cf::own(unsafe { CGWindowListCopyWindowInfo(opt, 0) }) else {
+        return false;
+    };
+    for d in cf::array_items(list.0) {
+        unsafe {
+            let layer = cf::number_i64(cf::dict_get(d, kCGWindowLayer)).unwrap_or(0);
+            if !(101..1000).contains(&layer) {
+                continue;
+            }
+            let alpha = cf::number_f64(cf::dict_get(d, kCGWindowAlpha)).unwrap_or(1.0);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let owner = cf::to_string(cf::dict_get(d, kCGWindowOwnerName)).unwrap_or_default();
+            if owner != "Window Server" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Make an app frontmost without bringing any of its windows forward (an empty

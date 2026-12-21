@@ -250,6 +250,7 @@ pub struct Model {
     /// Windows that left with a macOS desktop switch: their workspace, for when they return.
     departed: HashMap<Wid, usize>,
     restore: HashMap<Wid, Restore>,
+    restore_until: Option<f64>,
     mouse_was_down: bool,
     pub prev_ws: Option<usize>,
     effects: Vec<Effect>,
@@ -297,6 +298,7 @@ impl Model {
             float_override: HashMap::new(),
             departed: HashMap::new(),
             restore: HashMap::new(),
+            restore_until: None,
             mouse_was_down: false,
             prev_ws: None,
             effects: vec![],
@@ -587,9 +589,17 @@ impl Model {
         if self.observed_focus == Some(w) || self.intended_focus == Some(w) {
             // macOS will focus some other window of the app, maybe on a hidden workspace:
             // don't follow it there; focus this workspace's next window instead (Hyprland)
-            self.observed_focus = None;
-            if !native_space_changed && self.monitor_showing(win.ws).is_some() {
-                self.focus_active_ws();
+            if self.observed_focus == Some(w) {
+                self.observed_focus = None;
+            }
+            if self.intended_focus == Some(w) {
+                self.intended_focus = None;
+            }
+            if !native_space_changed {
+                if let Some(mon) = self.monitor_showing(win.ws) {
+                    self.active_mon = mon;
+                    self.focus_active_ws();
+                }
             }
         }
     }
@@ -655,9 +665,13 @@ impl Model {
                 st.zoomed = None;
             }
         }
-        // drop restore entries for windows that never showed up (after a while)
-        if self.started && self.now > 0.0 && !self.restore.is_empty() && s.pending.is_empty() {
-            self.restore.retain(|w, _| pending.contains(w));
+        // drop restore entries for windows that never showed up (after a grace period,
+        // so transient NotFound backoffs during startup don't wipe saved workspaces)
+        if !self.restore.is_empty() && self.now > 0.0 {
+            let until = *self.restore_until.get_or_insert(self.now + 10.0);
+            if self.started && self.now >= until && s.pending.is_empty() {
+                self.restore.clear();
+            }
         }
         self.started = true;
         // a frame still being applied: its settle time counts from when it lands
@@ -856,10 +870,11 @@ impl Model {
         let resized = !b.same_size(&reference, 4.0);
         let mon = self.monitor_showing(ws).unwrap_or(self.active_mon);
         let area = self.area(mon);
-        let minmap: HashMap<Wid, (f64, f64)> = self.wins.iter().map(|(&w, x)| (w, x.min)).collect();
-        let mins = |w: Wid| minmap.get(&w).copied().unwrap_or((0.0, 0.0));
         if resized {
             if self.wss[&ws].layout == LayoutKind::Dwindle {
+                self.settle_ws(ws);
+                let wins = &self.wins;
+                let mins = |w: Wid| wins.get(&w).map(|x| x.min).unwrap_or((0.0, 0.0));
                 let st = self.wss.get_mut(&ws).unwrap();
                 if (b.x - reference.x).abs() > 4.0 {
                     st.tree
@@ -933,8 +948,22 @@ impl Model {
         win.gave_up_until = 0.0;
     }
 
-    fn mins_fn(&self) -> impl Fn(Wid) -> (f64, f64) + '_ {
-        |w| self.wins.get(&w).map(|x| x.min).unwrap_or((0.0, 0.0))
+    /// Ensure `ws`'s dwindle tree has settled auto orientations matching its current area.
+    fn settle_ws(&mut self, ws: usize) {
+        let Some(st) = self.wss.get(&ws) else { return };
+        if st.layout != LayoutKind::Dwindle
+            || st.tree.leaves().iter().any(|l| !self.wins.contains_key(l))
+        {
+            return;
+        }
+        let mon = self.monitor_showing(ws).unwrap_or(self.active_mon);
+        let area = self.area(mon);
+        let gap = self.cfg.gap;
+        let wins = &self.wins;
+        let mins = |w: Wid| wins.get(&w).map(|x| x.min).unwrap_or((0.0, 0.0));
+        if let Some(st) = self.wss.get_mut(&ws) {
+            st.tree.settle(area, gap, &mins);
+        }
     }
 
     /// Move a window to another workspace (keeps its floating state).
@@ -976,10 +1005,11 @@ impl Model {
                     g.max_x() <= f.x + 1.0
                 };
                 let below = g.y >= f.max_y() - 1.0
+                    && g.y < f.max_y() + 4000.0
                     && (if right {
-                        g.max_x() > f.max_x() - 2.0
+                        g.max_x() > f.max_x() + 1.0 && g.x < f.max_x() + w
                     } else {
-                        g.x < f.x + 2.0
+                        g.x < f.x - 1.0 && g.max_x() > f.x - w
                     });
                 (beside && g.max_y() > f.y && g.y < f.max_y() + 4000.0) || below
             })
@@ -1011,23 +1041,39 @@ impl Model {
         let gap = self.cfg.gap;
         for &(mon, ws) in &shown {
             let area = self.area(mon);
-            let Some(st) = self.wss.get(&ws) else {
-                continue;
+            let (layout, zoomed, has_pending) = {
+                let Some(st) = self.wss.get(&ws) else {
+                    continue;
+                };
+                (
+                    st.layout,
+                    st.zoomed,
+                    st.tree.leaves().iter().any(|l| !self.wins.contains_key(l)),
+                )
             };
-            let layout = st.layout;
-            let zoomed = st.zoomed;
-            // the tree without leaves that are still being looked up (no tile, no gap)
-            let mut tree = st.tree.clone();
-            for leaf in tree.leaves() {
-                if !self.wins.contains_key(&leaf) {
-                    tree.remove(leaf);
+            let wins = &self.wins;
+            let mins = |w: Wid| wins.get(&w).map(|x| x.min).unwrap_or((0.0, 0.0));
+            let tiles = if has_pending {
+                // the tree without leaves that are still being looked up (no tile, no gap)
+                let mut tree = self.wss[&ws].tree.clone();
+                for leaf in tree.leaves() {
+                    if !wins.contains_key(&leaf) {
+                        tree.remove(leaf);
+                    }
                 }
-            }
-            let mins = self.mins_fn();
-            let tiles = match layout {
-                LayoutKind::Dwindle => tree.layout(area, gap, &mins),
-                LayoutKind::Stack => tree.leaves().into_iter().map(|w| (w, area)).collect(),
-                LayoutKind::Float => vec![],
+                match layout {
+                    LayoutKind::Dwindle => tree.layout(area, gap, &mins),
+                    LayoutKind::Stack => tree.leaves().into_iter().map(|w| (w, area)).collect(),
+                    LayoutKind::Float => vec![],
+                }
+            } else {
+                // settle in place so split/resize/balance/rotate see the true orientations
+                let st = self.wss.get_mut(&ws).unwrap();
+                match layout {
+                    LayoutKind::Dwindle => st.tree.layout(area, gap, &mins),
+                    LayoutKind::Stack => st.tree.leaves().into_iter().map(|w| (w, area)).collect(),
+                    LayoutKind::Float => vec![],
+                }
             };
             for (w, mut r) in tiles {
                 if zoomed == Some(w) {
@@ -1066,15 +1112,7 @@ impl Model {
                     let r = x
                         .float_frame
                         .filter(|f| !mostly_offscreen(f, &self.monitors))
-                        .unwrap_or_else(|| {
-                            let (fw, fh) = (x.bounds.w.min(area.w), x.bounds.h.min(area.h));
-                            rect(
-                                area.x + (area.w - fw) / 2.0,
-                                area.y + (area.h - fh) / 2.0,
-                                fw,
-                                fh,
-                            )
-                        });
+                        .unwrap_or_else(|| centred(x.bounds, area));
                     Some(Goal {
                         kind: GoalKind::Restore,
                         rect: r,
@@ -1125,11 +1163,28 @@ impl Model {
             );
         }
         for (w, g) in goals {
+            let laid_out = self.is_laid_out(w);
+            let monitors = &self.monitors;
             let win = self.wins.get_mut(&w).unwrap();
             let was_hide = win.goal.is_some_and(|g| g.kind == GoalKind::Hide);
             if let Some(g) = g {
                 if g.kind == GoalKind::Hide && !win.hidden {
                     // about to leave the screen: remember a free window's place
+                    if !laid_out {
+                        let place = match win.goal {
+                            Some(cur)
+                                if cur.kind == GoalKind::Restore
+                                    && !mostly_offscreen(&cur.rect, monitors) =>
+                            {
+                                Some(cur.rect)
+                            }
+                            _ if !mostly_offscreen(&win.bounds, monitors) => Some(win.bounds),
+                            _ => None,
+                        };
+                        if let Some(r) = place {
+                            win.float_frame = Some(r);
+                        }
+                    }
                     win.hidden = true;
                 } else if g.kind != GoalKind::Hide {
                     win.hidden = false;
@@ -1465,11 +1520,13 @@ impl Model {
             "split" => {
                 let w = need()?;
                 let ws = self.wins[&w].ws;
+                self.settle_ws(ws);
                 self.ws_mut(ws).tree.toggle_split(w);
                 Ok(String::new())
             }
             "balance" | "rotate" | "mirror" => {
                 let ws = self.active_ws();
+                self.settle_ws(ws);
                 let st = self.ws_mut(ws);
                 match cmd {
                     "balance" => st.tree.balance(),
@@ -1601,6 +1658,9 @@ impl Model {
         }
         if let Some(m) = self.monitor_showing(ws) {
             // already on another display: go there (Hyprland focuses that monitor)
+            if let Some(prev) = self.shown.get(&mon).copied() {
+                self.prev_ws = Some(prev);
+            }
             self.active_mon = m;
         } else {
             self.show_ws(ws, mon);
@@ -1613,6 +1673,7 @@ impl Model {
         if from == ws {
             return;
         }
+        let was_focused = self.observed_focus == Some(w) || self.intended_focus == Some(w);
         self.move_to_ws(w, ws);
         if follow {
             if let Some(m) = self.monitor_showing(ws) {
@@ -1622,11 +1683,12 @@ impl Model {
                 self.show_ws(ws, mon);
             }
             self.focus_window(w);
-        } else if self.monitor_showing(from).is_some() {
-            // the window left: focus the next one here (Hyprland's movetoworkspacesilent)
-            let mon = self.monitor_showing(from).unwrap();
-            self.active_mon = mon;
-            self.focus_active_ws();
+        } else if was_focused {
+            if let Some(mon) = self.monitor_showing(from) {
+                // the window left: focus the next one here (Hyprland's movetoworkspacesilent)
+                self.active_mon = mon;
+                self.focus_active_ws();
+            }
         }
     }
 
@@ -1696,12 +1758,13 @@ impl Model {
                 }
             }
         }
-        let cands: Vec<(Wid, Rect)> = self
+        let mut cands: Vec<(Wid, Rect)> = self
             .wins
             .iter()
             .filter(|(&w, x)| x.ws == ws && Some(w) != focused && !x.hidden)
             .filter_map(|(&w, _)| self.rect_of(w).map(|r| (w, r)))
             .collect();
+        cands.sort_by_key(|(w, _)| *w);
         // from a tile, tiles first (like yabai); floating windows only if no tile is that way
         let from_tile = focused.is_some_and(|f| self.is_laid_out(f));
         let tiles: Vec<(Wid, Rect)> = cands
@@ -1726,12 +1789,13 @@ impl Model {
         let tws = self.shown[&m];
         // the window on that display nearest to where we come from
         let from = focused.and_then(|f| self.rect_of(f));
-        let theirs: Vec<(Wid, Rect)> = self
+        let mut theirs: Vec<(Wid, Rect)> = self
             .wins
             .iter()
             .filter(|(_, x)| x.ws == tws)
             .filter_map(|(&w, _)| self.rect_of(w).map(|r| (w, r)))
             .collect();
+        theirs.sort_by_key(|(w, _)| *w);
         match from.and_then(|r| neighbor(r, d, &theirs)) {
             Some(w) => self.focus_window(w),
             None => self.focus_active_ws(),
@@ -1778,9 +1842,9 @@ impl Model {
             if self.wss[&ws].layout != LayoutKind::Dwindle {
                 return Err("nothing to resize in this layout".into());
             }
-            let mins: HashMap<Wid, (f64, f64)> =
-                self.wins.iter().map(|(&w, x)| (w, x.min)).collect();
-            let m = |w: Wid| mins.get(&w).copied().unwrap_or((0.0, 0.0));
+            self.settle_ws(ws);
+            let wins = &self.wins;
+            let m = |w: Wid| wins.get(&w).map(|x| x.min).unwrap_or((0.0, 0.0));
             let st = self.wss.get_mut(&ws).unwrap();
             // move the edge on side d outwards; with no edge there, pull the opposite one in
             if !st.tree.resize(f, d, px, area, gap, &m)
@@ -1793,18 +1857,18 @@ impl Model {
         let mut r = self.free_rect(f, area);
         match d {
             Dir::West => {
-                r.x -= px;
-                r.w += px;
+                let max_x = r.max_x();
+                r.w = (r.w + px).max(100.0);
+                r.x = max_x - r.w;
             }
-            Dir::East => r.w += px,
+            Dir::East => r.w = (r.w + px).max(100.0),
             Dir::North => {
-                r.y -= px;
-                r.h += px;
+                let max_y = r.max_y();
+                r.h = (r.h + px).max(60.0);
+                r.y = max_y - r.h;
             }
-            Dir::South => r.h += px,
+            Dir::South => r.h = (r.h + px).max(60.0),
         }
-        r.w = r.w.max(100.0);
-        r.h = r.h.max(60.0);
         let win = self.wins.get_mut(&f).unwrap();
         win.goal = Some(Goal {
             kind: GoalKind::Restore,
@@ -2033,18 +2097,20 @@ impl Model {
                 }
                 ["shown", m, ws] => {
                     if let (Ok(m), Ok(ws)) = (m.parse(), ws.parse::<usize>()) {
-                        if ws >= 1 && !self.shown.values().any(|&x| x == ws) {
+                        if (1..=99).contains(&ws) && !self.shown.values().any(|&x| x == ws) {
                             self.shown.insert(m, ws);
                         }
                     }
                 }
-                ["prev", n] => self.prev_ws = n.parse().ok(),
+                ["prev", n] => {
+                    self.prev_ws = n.parse().ok().filter(|n| (1..=99).contains(n));
+                }
                 ["ws", n, layout, z, m, tree @ ..] => {
                     let (Ok(n), Some(layout)) = (n.parse::<usize>(), LayoutKind::parse(layout))
                     else {
                         continue;
                     };
-                    if n == 0 {
+                    if !(1..=99).contains(&n) {
                         continue;
                     }
                     let Some(tree) = Tree::deserialize(&tree.join(" ")) else {
@@ -2065,8 +2131,9 @@ impl Model {
                         .filter_map(|v| v.parse().ok())
                         .filter(|v: &f64| v.is_finite())
                         .collect();
-                    let frame = (nums.len() == 4).then(|| rect(nums[0], nums[1], nums[2], nums[3]));
-                    if ws >= 1 {
+                    let frame = (nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0)
+                        .then(|| rect(nums[0], nums[1], nums[2], nums[3]));
+                    if (1..=99).contains(&ws) {
                         self.restore.insert(
                             w,
                             Restore {

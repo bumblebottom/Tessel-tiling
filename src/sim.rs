@@ -4,7 +4,7 @@
 //! promises: tiles never overlap, never leave gaps, hidden workspaces stay off screen.
 #![cfg(test)]
 use crate::config::Config;
-use crate::geom::{rect, Point, Rect};
+use crate::geom::{rect, Dir, Point, Rect};
 use crate::layout::Wid;
 use crate::model::*;
 
@@ -1167,6 +1167,181 @@ fn title_rule_catches_a_late_title() {
     s.check(true);
 }
 
+#[test]
+fn nested_split_resize_balance_rotate_and_drag() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    s.run(0.2);
+    let b = s.open("b");
+    s.run(0.2);
+    let c = s.open("c"); // a | (b / c)
+    s.run(0.3);
+    s.check(true);
+    assert!(s.frame(b).y < s.frame(c).y && (s.frame(b).x - s.frame(c).x).abs() < 1.0);
+
+    // split on c must flip the stacked (b / c) pair to side-by-side immediately
+    s.cmd("split").unwrap();
+    s.run(0.3);
+    s.check(true);
+    assert!(
+        (s.frame(b).y - s.frame(c).y).abs() < 1.0 && s.frame(b).x < s.frame(c).x,
+        "b={:?} c={:?}",
+        s.frame(b),
+        s.frame(c)
+    );
+    // flip back to stacked
+    s.cmd("split").unwrap();
+    s.run(0.3);
+    assert!(s.frame(b).y < s.frame(c).y);
+
+    // resize north on c must grow c upwards and shrink b
+    let hc0 = s.frame(c).h;
+    s.cmd("resize north 80").unwrap();
+    s.run(0.3);
+    s.check(true);
+    assert!((s.frame(c).h - (hc0 + 80.0)).abs() <= 1.0, "{:?}", s.frame(c));
+
+    // balance must keep a at ~half width (count_along(true) == 1 for stacked (b / c))
+    s.cmd("balance").unwrap();
+    s.run(0.3);
+    s.check(true);
+    let half_w = ((s.area().w - s.model.cfg.gap) / 2.0).round();
+    assert!((s.frame(a).w - half_w).abs() <= 1.0, "a={:?}", s.frame(a));
+    assert!((s.frame(b).h - s.frame(c).h).abs() <= 1.0);
+
+    // horizontal edge drag on c adjusts the stacked split
+    s.mouse_down = true;
+    s.run(0.1);
+    let fc = s.frame(c);
+    s.win_mut(c).unwrap().frame = rect(fc.x, fc.y - 60.0, fc.w, fc.h + 60.0);
+    s.run(0.2);
+    s.mouse_down = false;
+    s.run(0.3);
+    s.check(true);
+    assert!((s.frame(c).h - (fc.h + 60.0)).abs() <= 1.0, "{:?}", s.frame(c));
+
+    // rotate turns a | (b / c) 90 deg clockwise: a above (c | b)
+    s.cmd("rotate").unwrap();
+    s.run(0.3);
+    s.check(true);
+    assert!(s.frame(a).y < s.frame(b).y && (s.frame(b).y - s.frame(c).y).abs() < 1.0);
+}
+
+#[test]
+fn floating_resize_west_and_north_clamps_anchor() {
+    let mut s = Sim::new(cfg());
+    let a = s.open_with("Float", |w| {
+        w.kind = Kind::Float;
+        w.frame = rect(200.0, 200.0, 140.0, 100.0);
+    });
+    s.run(0.3);
+    s.cmd("resize west -200").unwrap();
+    s.run(0.3);
+    assert_eq!(s.frame(a), rect(240.0, 200.0, 100.0, 100.0));
+    s.cmd("resize north -200").unwrap();
+    s.run(0.3);
+    assert_eq!(s.frame(a), rect(240.0, 240.0, 100.0, 60.0));
+}
+
+#[test]
+fn stacked_monitors_hide_avoids_lower_display() {
+    let top = Monitor {
+        id: 1,
+        frame: rect(0.0, 0.0, 1440.0, 900.0),
+        visible: rect(0.0, 25.0, 1440.0, 875.0),
+    };
+    let lower = Monitor {
+        id: 2,
+        frame: rect(0.0, 900.0, 2560.0, 1440.0),
+        visible: rect(0.0, 900.0, 2560.0, 1440.0),
+    };
+    let mut s = Sim::with_monitors(cfg(), vec![top, lower]);
+    let a = s.open("a");
+    s.run(0.3);
+    s.cmd("workspace 3").unwrap();
+    s.run(0.3);
+    s.check(true);
+    // parked on left corner of top display, NOT on right where it would cover lower display
+    assert!(s.frame(a).max_x() <= 1.5, "{:?}", s.frame(a));
+}
+
+#[test]
+fn restore_survives_transient_empty_pending() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    s.run(0.2);
+    let b = s.open("b");
+    s.run(0.2);
+    s.cmd("send 2").unwrap();
+    s.run(0.3);
+    let saved = s.model.serialize();
+
+    // Restart where `b` is transiently missing (e.g. AX NotFound backoff) on pass 1-2
+    let mut m = Model::new(cfg());
+    m.load(&saved);
+    s.model = m;
+    let saved_b = s.wins.remove(s.wins.iter().position(|w| w.wid == b).unwrap());
+    s.run(0.2);
+    assert_eq!(s.model.wins[&a].ws, 1);
+    // `b` appears shortly afterwards and must still be restored to workspace 2
+    s.wins.push(saved_b);
+    s.run(0.3);
+    assert_eq!(s.model.wins[&b].ws, 2);
+    s.check(true);
+}
+
+#[test]
+fn load_rejects_corrupt_workspace_bounds_and_frames() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    let mut m = Model::new(cfg());
+    m.load("prev 0\nshown 1 500\nws 200 dwindle - - 100\nwin 100 999999 1 -10 -10 -50 0\n");
+    assert_eq!(m.prev_ws, None);
+    assert!(m.shown.is_empty());
+    s.model = m;
+    s.run(0.3);
+    assert_eq!(s.model.wins[&a].ws, 1);
+    assert!(s.model.listing().lines().count() < 20);
+    s.check(true);
+}
+
+#[test]
+fn send_unfocused_window_does_not_steal_focus() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    s.run(0.2);
+    let b = s.open("b");
+    s.run(0.3);
+    assert_eq!(s.focused, Some(b));
+    let snap = s.snapshot();
+    let (res, fx) = s.model.command(&snap, &["send", "2"], Some(a));
+    assert!(res.is_ok());
+    s.apply(fx);
+    s.run(0.3);
+    assert_eq!(s.model.wins[&a].ws, 2);
+    assert_eq!(s.focused, Some(b));
+    s.check(true);
+}
+
+#[test]
+fn free_window_resize_before_workspace_switch_is_remembered() {
+    let mut s = Sim::new(cfg());
+    let a = s.open_with("Float", |w| {
+        w.kind = Kind::Float;
+        w.frame = rect(200.0, 200.0, 400.0, 300.0);
+        w.delay = 0.2;
+    });
+    s.run(0.3);
+    s.cmd("resize east 120").unwrap();
+    // switch workspaces immediately before the resize frame finishes landing
+    s.cmd("workspace 2").unwrap();
+    s.run(0.5);
+    s.cmd("workspace 1").unwrap();
+    s.run(0.5);
+    assert_eq!(s.frame(a).w, 520.0);
+    s.check(true);
+}
+
 /// Small deterministic PRNG (no dependencies).
 struct Rng(u64);
 impl Rng {
@@ -1188,151 +1363,424 @@ fn fuzz_random_sessions() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
-    for seed in from..=std::env::var("FUZZ_SEEDS")
+    let to: u64 = std::env::var("FUZZ_SEEDS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(300u64)
-    {
-        let mut r = Rng(seed * 0x9E37_79B9_7F4A_7C15);
-        let two = seed % 4 == 0;
-        let mons = if two {
-            vec![
-                mbp(),
-                Monitor {
-                    id: 2,
-                    frame: rect(-1920.0, 0.0, 1920.0, 1080.0),
-                    visible: rect(-1920.0, 25.0, 1920.0, 1055.0),
-                },
-            ]
-        } else {
-            vec![mbp()]
-        };
-        let mut s = Sim::with_monitors(cfg(), mons);
-        let mut feasible = true;
-        let mut log = vec![];
-        for _step in 0..std::env::var("FUZZ_STEPS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(60)
-        {
-            let op = r.below(16);
-            log.push(op);
-            match op {
-                0..=3 => {
-                    if s.wins.len() < 9 {
-                        let min = if r.below(5) == 0 {
-                            (200.0 + r.below(300) as f64, 150.0 + r.below(200) as f64)
-                        } else {
-                            (0.0, 0.0)
-                        };
-                        let inc = (r.below(8) == 0).then_some((7.0, 15.0));
-                        let delay = [0.005, 0.03, 0.2][r.below(3) as usize];
-                        let kind = match r.below(12) {
-                            0 => Kind::Float,
-                            1 => Kind::Fixed,
-                            _ => Kind::Tile,
-                        };
-                        let app = format!("app{}", r.below(4));
-                        if min.0 > 0.0 {
-                            feasible = false; // re-checked below via settle
-                        }
-                        s.open_with(&app, |w| {
-                            w.min = min;
-                            w.inc = inc;
-                            w.delay = delay;
-                            w.kind = kind;
-                        });
+        .unwrap_or(300);
+    let steps: usize = std::env::var("FUZZ_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    for seed in from..=to {
+        fuzz_session(seed, steps);
+    }
+}
+
+/// Sessions that once found bugs, replayed on every run.
+#[test]
+fn fuzz_regressions() {
+    // 70220, 72380: split orientation settled from the previous pass and flipped forever
+    for seed in [70220, 72380] {
+        fuzz_session(seed, 150);
+    }
+}
+
+fn fuzz_session(seed: u64, steps: usize) {
+    let mut r = Rng(seed * 0x9E37_79B9_7F4A_7C15);
+    let two = seed.is_multiple_of(4);
+    let mons = if two {
+        vec![
+            mbp(),
+            Monitor {
+                id: 2,
+                frame: rect(-1920.0, 0.0, 1920.0, 1080.0),
+                visible: rect(-1920.0, 25.0, 1920.0, 1055.0),
+            },
+        ]
+    } else {
+        vec![mbp()]
+    };
+    let mut s = Sim::with_monitors(cfg(), mons);
+    let mut feasible = true;
+    let mut log = vec![];
+    for _step in 0..steps {
+        let op = r.below(16);
+        log.push(op);
+        match op {
+            0..=3 => {
+                if s.wins.len() < 9 {
+                    let min = if r.below(5) == 0 {
+                        (200.0 + r.below(300) as f64, 150.0 + r.below(200) as f64)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let inc = (r.below(8) == 0).then_some((7.0, 15.0));
+                    let delay = [0.005, 0.03, 0.2][r.below(3) as usize];
+                    let kind = match r.below(12) {
+                        0 => Kind::Float,
+                        1 => Kind::Fixed,
+                        _ => Kind::Tile,
+                    };
+                    let app = format!("app{}", r.below(4));
+                    if min.0 > 0.0 {
+                        feasible = false; // re-checked below via settle
                     }
+                    s.open_with(&app, |w| {
+                        w.min = min;
+                        w.inc = inc;
+                        w.delay = delay;
+                        w.kind = kind;
+                    });
                 }
-                4 | 5 => {
-                    if !s.wins.is_empty() {
-                        let i = r.below(s.wins.len() as u64) as usize;
-                        let w = s.wins[i].wid;
-                        if r.below(2) == 0 {
-                            s.close(w);
-                        } else if !s.dying.iter().any(|d| d.0 == w) {
-                            s.close_animated(w, 0.05 * (1 + r.below(6)) as f64);
-                        }
-                    }
-                }
-                6 => {
-                    let _ = s.cmd(&format!("workspace {}", 1 + r.below(4)));
-                }
-                7 => {
-                    let _ = s.cmd(&format!("send {}", 1 + r.below(4)));
-                }
-                8 => {
-                    let d = ["west", "east", "north", "south"][r.below(4) as usize];
-                    let _ = s.cmd(&format!("focus {d}"));
-                }
-                9 => {
-                    let d = ["west", "east", "north", "south"][r.below(4) as usize];
-                    let _ = s.cmd(&format!("swap {d}"));
-                }
-                10 => {
-                    let d = ["west", "east", "north", "south"][r.below(4) as usize];
-                    let _ = s.cmd(&format!("resize {d} {}", r.below(300) as i64 - 100));
-                }
-                11 => {
-                    let c = ["float", "split", "rotate", "balance", "mirror"][r.below(5) as usize];
-                    let _ = s.cmd(c);
-                }
-                12 => {
-                    // the user cmd+tabs to some window
-                    if !s.wins.is_empty() {
-                        let i = r.below(s.wins.len() as u64) as usize;
-                        s.focused = Some(s.wins[i].wid);
-                    }
-                }
-                13 => {
-                    let _ = s.cmd(&format!("send {} --follow", 1 + r.below(4)));
-                }
-                14 => {
-                    let _ = s.cmd(
-                        [
-                            "layout toggle-stack",
-                            "layout toggle-float",
-                            "zoom",
-                            "workspace back",
-                        ][r.below(4) as usize],
-                    );
-                }
-                _ => s.run(0.01 * r.below(10) as f64),
             }
-            s.run(0.02 * r.below(4) as f64);
+            4 | 5 => {
+                if !s.wins.is_empty() {
+                    let i = r.below(s.wins.len() as u64) as usize;
+                    let w = s.wins[i].wid;
+                    if r.below(2) == 0 {
+                        s.close(w);
+                    } else if !s.dying.iter().any(|d| d.0 == w) {
+                        s.close_animated(w, 0.05 * (1 + r.below(6)) as f64);
+                    }
+                }
+            }
+            6 => {
+                let _ = s.cmd(&format!("workspace {}", 1 + r.below(4)));
+            }
+            7 => {
+                let _ = s.cmd(&format!("send {}", 1 + r.below(4)));
+            }
+            8 => {
+                let d = ["west", "east", "north", "south"][r.below(4) as usize];
+                let _ = s.cmd(&format!("focus {d}"));
+            }
+            9 => {
+                let d = ["west", "east", "north", "south"][r.below(4) as usize];
+                let _ = s.cmd(&format!("swap {d}"));
+            }
+            10 => {
+                let d = ["west", "east", "north", "south"][r.below(4) as usize];
+                let _ = s.cmd(&format!("resize {d} {}", r.below(300) as i64 - 100));
+            }
+            11 => {
+                let c = ["float", "split", "rotate", "balance", "mirror"][r.below(5) as usize];
+                let _ = s.cmd(c);
+            }
+            12 => {
+                // the user cmd+tabs to some window
+                if !s.wins.is_empty() {
+                    let i = r.below(s.wins.len() as u64) as usize;
+                    s.focused = Some(s.wins[i].wid);
+                }
+            }
+            13 => {
+                let _ = s.cmd(&format!("send {} --follow", 1 + r.below(4)));
+            }
+            14 => {
+                let _ = s.cmd(
+                    [
+                        "layout toggle-stack",
+                        "layout toggle-float",
+                        "zoom",
+                        "workspace back",
+                    ][r.below(4) as usize],
+                );
+            }
+            _ => s.run(0.01 * r.below(10) as f64),
         }
-        // leave everything in a checkable state and let it settle
-        for st in s.model.wss.values_mut() {
-            st.zoomed = None;
-            st.layout = crate::config::LayoutKind::Dwindle;
+        s.run(0.02 * r.below(4) as f64);
+    }
+    // leave everything in a checkable state and let it settle
+    for st in s.model.wss.values_mut() {
+        st.zoomed = None;
+        st.layout = crate::config::LayoutKind::Dwindle;
+    }
+    for w in s.model.wins.values_mut() {
+        w.sent = None;
+    }
+    s.run(2.0);
+    // minimum sizes that don't fit can't avoid overlap; check whether they fit
+    let ok = feasible || {
+        s.model.shown.iter().all(|(&m, &ws)| {
+            let area = s.model.area(m);
+            let tiles = s.model.wss[&ws].tree.leaves();
+            let sum_w: f64 = tiles.iter().map(|w| s.model.wins[w].min.0).sum();
+            let sum_h: f64 = tiles.iter().map(|w| s.model.wins[w].min.1).sum();
+            sum_w + 20.0 * tiles.len() as f64 <= area.w * 0.5
+                && sum_h + 20.0 * tiles.len() as f64 <= area.h * 0.5
+        })
+    };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.check(ok)));
+    if res.is_err() {
+        panic!("seed {seed} failed after ops {log:?}");
+    }
+    // settled: nothing more to do
+    let sent = s.frames_sent;
+    s.run(3.0);
+    let extra = s.frames_sent - sent;
+    assert!(
+        extra <= 2 * RETRY_BUDGET as usize,
+        "seed {seed}: still sending frames ({extra})\n{}",
+        s.model.dump()
+    );
+}
+
+// ------------------------------------------------------------ command effects
+//
+// The invariants above (no overlap, no gaps, hidden off screen) hold even when a command
+// silently does nothing. These tests check that every command visibly does what it says,
+// for every window of several layouts (2 to 6 windows, two tree shapes).
+
+/// `n` tiled windows. `shape` 0 always splits the newest window (a spiral); shape 1
+/// splits an earlier one first, for a different tree.
+fn effect_setup(n: usize, shape: usize) -> (Sim, Vec<Wid>) {
+    let mut s = Sim::new(cfg());
+    let mut ws: Vec<Wid> = vec![];
+    for k in 0..n {
+        if shape == 1 && k >= 2 {
+            s.focused = Some(ws[(k * 7) % ws.len()]);
+            s.run(0.1);
         }
-        for w in s.model.wins.values_mut() {
-            w.sent = None;
+        ws.push(s.open(&format!("app{k}")));
+        s.run(0.3);
+    }
+    s.run(0.5);
+    s.check(true);
+    (s, ws)
+}
+
+fn frames_of(s: &Sim, ws: &[Wid]) -> Vec<Rect> {
+    ws.iter().map(|&w| s.frame(w)).collect()
+}
+
+const DIRS: [(&str, Dir); 4] = [
+    ("west", Dir::West),
+    ("east", Dir::East),
+    ("north", Dir::North),
+    ("south", Dir::South),
+];
+
+/// Is there a tile on that side of `r` (tiles cover the area, so: not at its edge)?
+fn has_side(r: Rect, a: Rect, d: Dir) -> bool {
+    match d {
+        Dir::West => r.x > a.x + 1.0,
+        Dir::East => r.max_x() < a.max_x() - 1.0,
+        Dir::North => r.y > a.y + 1.0,
+        Dir::South => r.max_y() < a.max_y() - 1.0,
+    }
+}
+
+/// `b` lies on side `d` of `r`.
+fn on_side(r: Rect, b: Rect, d: Dir) -> bool {
+    match d {
+        Dir::West => b.max_x() <= r.x + 1.0,
+        Dir::East => b.x >= r.max_x() - 1.0,
+        Dir::North => b.max_y() <= r.y + 1.0,
+        Dir::South => b.y >= r.max_y() - 1.0,
+    }
+}
+
+fn layouts() -> Vec<(usize, usize)> {
+    (2..=6).flat_map(|n| [(n, 0), (n, 1)]).collect()
+}
+
+#[test]
+fn effect_focus_moves_to_that_side() {
+    for (n, shape) in layouts() {
+        for i in 0..n {
+            for (name, d) in DIRS {
+                let (mut s, ws) = effect_setup(n, shape);
+                let f = ws[i];
+                s.focused = Some(f);
+                s.run(0.1);
+                let (r, a) = (s.frame(f), s.area());
+                let _ = s.cmd(&format!("focus {name}"));
+                s.run(0.2);
+                let now = s.focused.expect("something focused");
+                let ctx = format!("{n} windows shape {shape}, window {i}, focus {name}");
+                if has_side(r, a, d) {
+                    assert_ne!(now, f, "{ctx}: focus didn't move");
+                    assert!(on_side(r, s.frame(now), d), "{ctx}: went the wrong way");
+                } else {
+                    assert_eq!(now, f, "{ctx}: moved at the screen edge");
+                }
+            }
         }
-        s.run(2.0);
-        // minimum sizes that don't fit can't avoid overlap; check whether they fit
-        let ok = feasible || {
-            s.model.shown.iter().all(|(&m, &ws)| {
-                let area = s.model.area(m);
-                let tiles = s.model.wss[&ws].tree.leaves();
-                let sum_w: f64 = tiles.iter().map(|w| s.model.wins[w].min.0).sum();
-                let sum_h: f64 = tiles.iter().map(|w| s.model.wins[w].min.1).sum();
-                sum_w + 20.0 * tiles.len() as f64 <= area.w * 0.5
-                    && sum_h + 20.0 * tiles.len() as f64 <= area.h * 0.5
-            })
-        };
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.check(ok)));
-        if res.is_err() {
-            panic!("seed {seed} failed after ops {log:?}");
+    }
+}
+
+#[test]
+fn effect_swap_moves_the_window_that_way() {
+    for (n, shape) in layouts() {
+        for i in 0..n {
+            for (name, d) in DIRS {
+                let (mut s, ws) = effect_setup(n, shape);
+                let f = ws[i];
+                s.focused = Some(f);
+                s.run(0.1);
+                let (r, a) = (s.frame(f), s.area());
+                let res = s.cmd(&format!("swap {name}"));
+                s.run(0.5);
+                s.check(true);
+                let ctx = format!("{n} windows shape {shape}, window {i}, swap {name}");
+                if has_side(r, a, d) {
+                    assert!(res.is_ok(), "{ctx}: {res:?}");
+                    let b = s.frame(f);
+                    let moved = match d {
+                        Dir::West => b.x < r.x - 1.0,
+                        Dir::East => b.x > r.x + 1.0,
+                        Dir::North => b.y < r.y - 1.0,
+                        Dir::South => b.y > r.y + 1.0,
+                    };
+                    assert!(moved, "{ctx}: {r:?} -> {b:?}");
+                    assert_eq!(s.focused, Some(f), "{ctx}: focus should stay on the window");
+                } else {
+                    assert_eq!(s.frame(f), r, "{ctx}: moved at the screen edge");
+                }
+            }
         }
-        // settled: nothing more to do
-        let sent = s.frames_sent;
-        s.run(3.0);
-        let extra = s.frames_sent - sent;
-        assert!(
-            extra <= 2 * RETRY_BUDGET as usize,
-            "seed {seed}: still sending frames ({extra})\n{}",
-            s.model.dump()
-        );
+    }
+}
+
+#[test]
+fn effect_resize_moves_the_boundary_exactly() {
+    const PX: f64 = 60.0;
+    for (n, shape) in layouts() {
+        for i in 0..n {
+            for (name, d) in DIRS {
+                let (mut s, ws) = effect_setup(n, shape);
+                let f = ws[i];
+                s.focused = Some(f);
+                s.run(0.1);
+                let (r, a) = (s.frame(f), s.area());
+                let res = s.cmd(&format!("resize {name} {PX}"));
+                s.run(0.5);
+                s.check(true);
+                let b = s.frame(f);
+                let ctx = format!("{n} windows shape {shape}, window {i}, resize {name}: {r:?} -> {b:?}");
+                let horizontal = matches!(d, Dir::West | Dir::East);
+                // the boundary on side d moves outwards; with none there, the opposite
+                // one moves in the same direction (the tile shrinks)
+                let (edge, other) = (has_side(r, a, d), has_side(r, a, d.opposite()));
+                if !edge && !other {
+                    assert!(res.is_err(), "{ctx}: should say there is nothing to resize");
+                    assert_eq!(b, r, "{ctx}");
+                    continue;
+                }
+                assert!(res.is_ok(), "{ctx}: {res:?}");
+                let close = |x: f64, y: f64| (x - y).abs() <= 1.0;
+                let sign = if matches!(d, Dir::East | Dir::South) { 1.0 } else { -1.0 };
+                let (lo0, hi0, lo1, hi1) = if horizontal {
+                    (r.x, r.max_x(), b.x, b.max_x())
+                } else {
+                    (r.y, r.max_y(), b.y, b.max_y())
+                };
+                let moving_hi = (edge && sign > 0.0) || (!edge && sign < 0.0);
+                // the requested boundary moves exactly PX; the tile's other edge may move
+                // too when it sits inside a nested split (splits keep their ratios)
+                if moving_hi {
+                    assert!(close(hi1, hi0 + sign * PX), "{ctx}");
+                } else {
+                    assert!(close(lo1, lo0 + sign * PX), "{ctx}");
+                }
+                let _ = (lo1, hi1);
+            }
+        }
+    }
+}
+
+#[test]
+fn effect_split_changes_the_windows_shape() {
+    for (n, shape) in layouts() {
+        for i in 0..n {
+            let (mut s, ws) = effect_setup(n, shape);
+            let f = ws[i];
+            s.focused = Some(f);
+            s.run(0.1);
+            let r = s.frame(f);
+            s.cmd("split").unwrap();
+            s.run(0.5);
+            s.check(true);
+            assert_ne!(s.frame(f), r, "{n} windows shape {shape}, window {i}: split did nothing");
+        }
+    }
+}
+
+#[test]
+fn effect_zoom_float_stack_and_send() {
+    for (n, shape) in layouts() {
+        for i in 0..n {
+            let (mut s, ws) = effect_setup(n, shape);
+            let f = ws[i];
+            s.focused = Some(f);
+            s.run(0.1);
+            let before = frames_of(&s, &ws);
+            let ctx = format!("{n} windows shape {shape}, window {i}");
+
+            s.cmd("zoom").unwrap();
+            s.run(0.5);
+            assert_eq!(s.frame(f), s.area(), "{ctx}: zoom");
+            s.cmd("zoom").unwrap();
+            s.run(0.5);
+            assert_eq!(frames_of(&s, &ws), before, "{ctx}: zoom back");
+
+            s.cmd("float").unwrap();
+            s.run(0.5);
+            s.check(true);
+            assert_ne!(s.frame(f), before[i], "{ctx}: float");
+            s.focused = Some(f);
+            s.cmd("float").unwrap();
+            s.run(0.5);
+            s.check(true);
+            assert!(s.frame(f).overlap_area(&s.frame(ws[(i + 1) % n])) < 1.0, "{ctx}: tiled again");
+
+            s.cmd("layout toggle-stack").unwrap();
+            s.run(0.5);
+            for &w in &ws {
+                assert_eq!(s.frame(w), s.area(), "{ctx}: stack");
+            }
+            s.cmd("layout toggle-stack").unwrap();
+            s.run(0.5);
+            s.check(true);
+
+            s.focused = Some(f);
+            s.cmd("send 2").unwrap();
+            s.run(0.5);
+            s.check(true);
+            assert!(s.frame(f).overlap_area(&s.area()) < 1.0, "{ctx}: send left it on screen");
+        }
+    }
+}
+
+#[test]
+fn effect_rotate_mirror_balance_change_the_layout() {
+    for (n, shape) in layouts() {
+        let ctx = format!("{n} windows shape {shape}");
+        for cmd in ["rotate", "mirror", "mirror y"] {
+            let (mut s, ws) = effect_setup(n, shape);
+            let before = frames_of(&s, &ws);
+            // mirroring top-bottom only changes something if windows are stacked, and
+            // left-right only if they are side by side
+            let stacked = before.iter().any(|r| (r.y - before[0].y).abs() > 1.0);
+            let beside = before.iter().any(|r| (r.x - before[0].x).abs() > 1.0);
+            if (cmd == "mirror y" && !stacked) || (cmd == "mirror" && !beside) {
+                continue;
+            }
+            s.cmd(cmd).unwrap();
+            s.run(0.5);
+            s.check(true);
+            assert_ne!(frames_of(&s, &ws), before, "{ctx}: {cmd} did nothing");
+        }
+        let (mut s, ws) = effect_setup(n, shape);
+        let before = frames_of(&s, &ws);
+        s.focused = Some(ws[0]);
+        s.cmd("resize east 80").or_else(|_| s.cmd("resize south 80")).unwrap();
+        s.run(0.5);
+        let resized = frames_of(&s, &ws);
+        assert_ne!(resized, before, "{ctx}: resize did nothing");
+        s.cmd("balance").unwrap();
+        s.run(0.5);
+        s.check(true);
+        assert_ne!(frames_of(&s, &ws), resized, "{ctx}: balance did nothing");
     }
 }

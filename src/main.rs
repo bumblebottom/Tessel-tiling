@@ -93,7 +93,7 @@ fn kick() {
 
 /// Wake the main loop from any thread (worker results, IPC, signals).
 pub fn wake_main() {
-    let src = SOURCE.load(Ordering::Relaxed);
+    let src = SOURCE.load(Ordering::Acquire);
     if src != 0 {
         unsafe {
             CFRunLoopSourceSignal(src as CFRunLoopSourceRef);
@@ -160,13 +160,15 @@ impl Daemon {
     fn command(&mut self, line: &str) -> Result<String, String> {
         let mut args: Vec<&str> = line.split_whitespace().collect();
         let mut target = None;
-        if let Some(i) = args.iter().position(|a| *a == "--window") {
-            target = Some(
-                args.get(i + 1)
-                    .and_then(|v| v.parse().ok())
-                    .ok_or("--window <id>")?,
-            );
-            args.drain(i..i + 2);
+        if args.first() != Some(&"bind") {
+            if let Some(i) = args.iter().position(|a| *a == "--window") {
+                target = Some(
+                    args.get(i + 1)
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("--window <id>")?,
+                );
+                args.drain(i..i + 2);
+            }
         }
         match args.first().copied() {
             Some("reload") => {
@@ -194,7 +196,7 @@ impl Daemon {
                 let rest = line.trim_start().strip_prefix("bind").unwrap_or("").trim();
                 let b = keys::parse_bind(rest)?;
                 let name = keys::combo_name(b.mods, &b.key);
-                self.model.cfg.binds.push(b);
+                keys::upsert_bind(&mut self.model.cfg.binds, b);
                 keys::set(&self.model.cfg.binds);
                 return Ok(format!("bound {name}\n"));
             }
@@ -257,9 +259,7 @@ impl Daemon {
 }
 
 fn apply_mouse_settings(cfg: &config::Config) {
-    let mut m = mouse::SETTINGS.lock().unwrap();
-    m.modifier = cfg.mouse_modifier;
-    m.focus_follows_mouse = cfg.focus_follows_mouse;
+    mouse::set_settings(cfg.mouse_modifier, cfg.focus_follows_mouse);
 }
 
 // ---------------------------------------------------------------- callbacks
@@ -275,7 +275,7 @@ extern "C" fn ax_callback(
         "AXFocusedWindowChanged" | "AXApplicationActivated" | "AXMainWindowChanged" => {
             with_d(|d| d.plat.focus_dirty = true);
         }
-        "AXWindowCreated" => {
+        "AXWindowCreated" if !el.is_null() => {
             let mut pid = 0;
             unsafe { AXUIElementGetPid(el, &mut pid) };
             with_d(|d| d.plat.retry_app(pid));
@@ -294,10 +294,13 @@ extern "C" fn ax_callback(
                 }
             });
         }
-        "AXTitleChanged" => {
+        "AXTitleChanged" if !el.is_null() => {
             let mut wid = 0u32;
             if unsafe { _AXUIElementGetWindow(el, &mut wid) } == kAXErrorSuccess && wid != 0 {
-                TITLES.lock().unwrap().push(wid);
+                let mut titles = TITLES.lock().unwrap();
+                if !titles.contains(&wid) {
+                    titles.push(wid);
+                }
             }
         }
         _ => {}
@@ -347,7 +350,6 @@ fn key_command(line: String) {
     wake_main();
 }
 
-fn hook_down() {}
 fn hook_grab(p: CGPoint) -> Option<(cf::Cf, CGRect)> {
     with_d(|d| d.grab(p)).flatten()
 }
@@ -388,6 +390,9 @@ extern "C" fn inbox(_info: *mut c_void) {
             let _ = reply.send(d.command(&line));
         }
     });
+    if platform::has_messages() {
+        kick();
+    }
 }
 
 /// SIGTERM/SIGINT: bring every parked window back on screen, then exit. (Restarting
@@ -410,9 +415,11 @@ fn shutdown() {
 fn serve(listener: UnixListener) {
     for stream in listener.incoming().flatten() {
         std::thread::spawn(move || {
+            use std::io::Read;
             let mut line = String::new();
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-            let mut r = BufReader::new(&stream);
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut r = BufReader::new((&stream).take(64 * 1024));
             if r.read_line(&mut line).is_err() || line.trim().is_empty() {
                 return; // a bare connect (the "already running" probe)
             }
@@ -467,6 +474,9 @@ fn wait_for_permission() {
     }
     log("waiting for Accessibility permission (System Settings > Privacy & Security > Accessibility > Tessel)");
     for _ in 0..10 {
+        if QUIT.load(Ordering::SeqCst) {
+            std::process::exit(0);
+        }
         std::thread::sleep(std::time::Duration::from_secs(1));
         if ax::trusted(false) {
             log("permission granted");
@@ -506,7 +516,7 @@ fn daemon() {
     let mut plat = platform::Platform::new(ax_callback);
     unsafe { tessel_app_init(app_event) };
     let mut pids = [0i32; 512];
-    let n = unsafe { tessel_regular_apps(pids.as_mut_ptr(), 512) }.max(0) as usize;
+    let n = (unsafe { tessel_regular_apps(pids.as_mut_ptr(), 512) }.max(0) as usize).min(512);
     for &pid in &pids[..n] {
         plat.ensure_app(pid);
     }
@@ -525,23 +535,7 @@ fn daemon() {
             ffm_last: None,
         })
     });
-    if !mouse::install(mouse::Hooks {
-        on_down: hook_down,
-        grab: hook_grab,
-        on_move: hook_move,
-        on_up: hook_up,
-    }) {
-        log("could not create the mouse event tap; mouse features disabled");
-    }
-    with_d(|d| keys::set(&d.model.cfg.binds));
-    if !keys::input_monitoring(true) {
-        log("keyboard shortcuts need Input Monitoring: System Settings > Privacy & Security > Input Monitoring > Tessel");
-    }
-    if keys::install(key_command) {
-        log(format!("keyboard shortcuts on ({} bindings)", with_d(|d| d.model.cfg.binds.len()).unwrap_or(0)));
-    } else {
-        log("could not create the keyboard event tap; shortcuts disabled");
-    }
+    // Set up main-loop source and timers before starting taps / IPC server so no early wakeup is lost.
     unsafe {
         let mut sctx = CFRunLoopSourceContext {
             version: 0,
@@ -557,7 +551,7 @@ fn daemon() {
         };
         let src = CFRunLoopSourceCreate(ptr::null(), 0, &mut sctx);
         CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
-        SOURCE.store(src as usize, Ordering::Relaxed);
+        SOURCE.store(src as usize, Ordering::Release);
         let mut tctx = CFRunLoopTimerContext {
             version: 0,
             info: ptr::null_mut(),
@@ -589,7 +583,26 @@ fn daemon() {
         CFRunLoopAddTimer(CFRunLoopGetMain(), ffm, kCFRunLoopCommonModes);
         FFM_TIMER.store(ffm as usize, Ordering::Relaxed);
     }
+    if !mouse::install(mouse::Hooks {
+        grab: hook_grab,
+        on_move: hook_move,
+        on_up: hook_up,
+    }) {
+        log("could not create the mouse event tap; mouse features disabled");
+    }
+    with_d(|d| keys::set(&d.model.cfg.binds));
+    if !keys::input_monitoring(true) {
+        log("keyboard shortcuts need Input Monitoring: System Settings > Privacy & Security > Input Monitoring > Tessel");
+    }
+    if keys::install(key_command) {
+        log(format!("keyboard shortcuts on ({} bindings)", with_d(|d| d.model.cfg.binds.len()).unwrap_or(0)));
+    } else {
+        log("could not create the keyboard event tap; shortcuts disabled");
+    }
     std::thread::spawn(move || serve(listener));
+    if QUIT.load(Ordering::SeqCst) {
+        shutdown();
+    }
     unsafe { tessel_app_run() };
 }
 

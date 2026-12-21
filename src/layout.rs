@@ -92,13 +92,34 @@ impl Node {
         }
     }
 
+    /// Auto splits back to their initial orientation (what `insert_at` creates).
+    fn reset_auto(&mut self) {
+        if let Node::Split {
+            vertical, auto, a, b, ..
+        } = self
+        {
+            if *auto {
+                *vertical = true;
+            }
+            a.reset_auto();
+            b.reset_auto();
+        }
+    }
+
+    fn last_leaf(&self) -> Wid {
+        match self {
+            Node::Leaf(w) => *w,
+            Node::Split { b, .. } => b.last_leaf(),
+        }
+    }
+
     /// Minimum (width, height) the subtree needs.
     fn min_size(&self, gap: f64, mins: &dyn Mins) -> (f64, f64) {
         match self {
             Node::Leaf(w) => {
                 // counts the floor every split gives a side, so parents plan for it
                 let (mw, mh) = mins.min(*w);
-                (mw.max(MIN_SHARE), mh.max(MIN_SHARE))
+                (mw.max(MIN_SHARE).ceil(), mh.max(MIN_SHARE).ceil())
             }
             Node::Split { vertical, a, b, .. } => {
                 let (aw, ah) = a.min_size(gap, mins);
@@ -112,7 +133,7 @@ impl Node {
         }
     }
 
-    fn split(&self, r: Rect, gap: f64, mins: &dyn Mins) -> Option<(Rect, Rect)> {
+    fn split_with_mins(&self, r: Rect, gap: f64, mins: &dyn Mins) -> Option<(Rect, Rect, f64, f64)> {
         let Node::Split {
             vertical,
             ratio,
@@ -129,7 +150,12 @@ impl Node {
         } else {
             (am.1, bm.1)
         };
-        Some(split_rect(r, *vertical, *ratio, gap, amin, bmin))
+        let (ra, rb) = split_rect(r, *vertical, *ratio, gap, amin, bmin);
+        Some((ra, rb, amin, bmin))
+    }
+
+    fn split(&self, r: Rect, gap: f64, mins: &dyn Mins) -> Option<(Rect, Rect)> {
+        self.split_with_mins(r, gap, mins).map(|(ra, rb, _, _)| (ra, rb))
     }
 
     fn layout(&self, r: Rect, gap: f64, mins: &dyn Mins, out: &mut Vec<(Wid, Rect)>) {
@@ -313,19 +339,8 @@ impl Node {
     /// The closest ancestor split with a boundary on that side is adjusted. Returns true
     /// if such a split exists (even when it is already at its limit).
     fn resize(&mut self, w: Wid, dir: Dir, delta: f64, r: Rect, gap: f64, mins: &dyn Mins) -> bool {
-        let Some((ra, rb)) = self.split(r, gap, mins) else {
+        let Some((ra, rb, amin, bmin)) = self.split_with_mins(r, gap, mins) else {
             return false;
-        };
-        let (amin, bmin) = match self {
-            Node::Split { vertical, a, b, .. } => {
-                let (am, bm) = (a.min_size(gap, mins), b.min_size(gap, mins));
-                if *vertical {
-                    (am.0, bm.0)
-                } else {
-                    (am.1, bm.1)
-                }
-            }
-            Node::Leaf(_) => return false,
         };
         let Node::Split {
             vertical,
@@ -365,8 +380,13 @@ impl Node {
         }
         let cur = if *vertical { ra.w } else { ra.h };
         let want = cur + if in_a { delta } else { -delta };
-        let lo = amin.max(MIN_TILE).min(avail / 2.0);
-        let hi = (avail - bmin.max(MIN_TILE)).max(avail / 2.0);
+        let am = amin.max(MIN_TILE);
+        let bm = bmin.max(MIN_TILE);
+        let (lo, hi) = if am + bm <= avail {
+            (am, avail - bm)
+        } else {
+            (am.min(avail / 2.0), (avail - bm).max(avail / 2.0))
+        };
         *ratio = (want.clamp(lo, hi) / avail).clamp(0.02, 0.98);
         true
     }
@@ -488,13 +508,24 @@ impl Tree {
         self.root.as_ref().is_some_and(|r| r.contains(w))
     }
 
-    /// Settle auto orientations, then compute every tile's rect.
-    pub fn layout(&mut self, area: Rect, gap: f64, mins: &dyn Mins) -> Vec<(Wid, Rect)> {
-        let mut out = vec![];
+    /// Re-derive the orientation of auto splits from the space they get, and keep the
+    /// result (commands act on the orientations on screen). Auto splits restart from the
+    /// same state every time, so the result depends only on the tree, the area and the
+    /// minimum sizes: settling from the previous result could flip between two layouts.
+    pub fn settle(&mut self, area: Rect, gap: f64, mins: &dyn Mins) {
         if let Some(r) = &mut self.root {
+            r.reset_auto();
             // twice: an orientation change below can change the minimum sizes above
             r.settle(area, gap, mins);
             r.settle(area, gap, mins);
+        }
+    }
+
+    /// Settle auto orientations, then compute every tile's rect.
+    pub fn layout(&mut self, area: Rect, gap: f64, mins: &dyn Mins) -> Vec<(Wid, Rect)> {
+        self.settle(area, gap, mins);
+        let mut out = vec![];
+        if let Some(r) = &self.root {
             r.layout(area, gap, mins, &mut out);
         }
         out
@@ -513,11 +544,7 @@ impl Tree {
         };
         let target = match at {
             Some(t) if root.contains(t) => t,
-            _ => {
-                let mut v = vec![];
-                root.leaves(&mut v);
-                *v.last().unwrap()
-            }
+            _ => root.last_leaf(),
         };
         root.insert_at(target, new, ratio);
     }
@@ -782,11 +809,30 @@ mod tests {
             assert!(covered <= A.w * A.h);
         }
     }
-}
+    #[test]
+    fn fractional_min_sizes_and_large_min_resize() {
+        // Two nested fractional minimums: parent min_size must include both ceilings.
+        let mut t = build(4);
+        let mins = |w: Wid| match w {
+            3 | 4 => (300.3, 0.0),
+            _ => (0.0, 0.0),
+        };
+        let l = t.layout(A, 10.0, &mins);
+        assert_tiles_exact(&l, A);
+        let r3 = l.iter().find(|x| x.0 == 3).unwrap().1;
+        let r4 = l.iter().find(|x| x.0 == 4).unwrap().1;
+        assert!(r3.w >= 301.0 && r4.w >= 301.0, "{r3:?} {r4:?}");
 
-#[cfg(test)]
-mod repro {
-    use super::*;
+        // Resizing against a minimum > avail/2 must clamp ratio to the true bound.
+        let mut t = build(2);
+        let big = |w: Wid| if w == 1 { (700.0, 0.0) } else { (0.0, 0.0) };
+        t.layout(A, 10.0, &big);
+        assert!(t.resize(1, Dir::East, -200.0, A, 10.0, &big));
+        if let Some(Node::Split { ratio, .. }) = t.root {
+            assert!((ratio - 700.0 / 990.0).abs() < 1e-6, "ratio drifted to {ratio}");
+        }
+    }
+
     #[test]
     fn seed42_tree() {
         let mut t = Tree::deserialize(
@@ -795,8 +841,7 @@ mod repro {
         .unwrap();
         let mins = |w: Wid| if w == 114 { (443.0, 0.0) } else { (0.0, 0.0) };
         let l = t.layout(rect(10.0, 43.0, 1420.0, 879.0), 10.0, &mins);
-        eprintln!("{l:?}\n{}", t.serialize());
-        tests::assert_tiles_exact(&l, rect(10.0, 43.0, 1420.0, 879.0));
+        assert_tiles_exact(&l, rect(10.0, 43.0, 1420.0, 879.0));
         assert!(l.iter().find(|x| x.0 == 114).unwrap().1.w >= 443.0);
     }
 }

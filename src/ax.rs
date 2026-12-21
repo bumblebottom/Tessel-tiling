@@ -179,17 +179,24 @@ pub fn windows(app: &Cf) -> Result<Vec<Cf>, AXError> {
 }
 
 pub fn set_position(el: &Cf, p: CGPoint) -> AXError {
-    let v = Cf(unsafe { AXValueCreate(kAXValueCGPointType, &p as *const _ as *const c_void) });
+    let Some(v) = Cf::own(unsafe { AXValueCreate(kAXValueCGPointType, &p as *const _ as *const c_void) }) else {
+        return kAXErrorCannotComplete;
+    };
     set_attr(el, "AXPosition", v.0)
 }
 
 pub fn set_size(el: &Cf, s: CGSize) -> AXError {
-    let v = Cf(unsafe { AXValueCreate(kAXValueCGSizeType, &s as *const _ as *const c_void) });
+    let Some(v) = Cf::own(unsafe { AXValueCreate(kAXValueCGSizeType, &s as *const _ as *const c_void) }) else {
+        return kAXErrorCannotComplete;
+    };
     set_attr(el, "AXSize", v.0)
 }
 
 pub fn position(el: &Cf) -> Option<CGPoint> {
     let v = attr(el, "AXPosition")?;
+    if unsafe { CFGetTypeID(v.0) != AXValueGetTypeID() } {
+        return None;
+    }
     let mut p = CGPoint::default();
     (unsafe { AXValueGetValue(v.0, kAXValueCGPointType, &mut p as *mut _ as *mut c_void) } != 0)
         .then_some(p)
@@ -197,6 +204,9 @@ pub fn position(el: &Cf) -> Option<CGPoint> {
 
 pub fn size(el: &Cf) -> Option<CGSize> {
     let v = attr(el, "AXSize")?;
+    if unsafe { CFGetTypeID(v.0) != AXValueGetTypeID() } {
+        return None;
+    }
     let mut s = CGSize::default();
     (unsafe { AXValueGetValue(v.0, kAXValueCGSizeType, &mut s as *mut _ as *mut c_void) } != 0)
         .then_some(s)

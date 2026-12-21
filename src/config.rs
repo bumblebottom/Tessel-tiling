@@ -135,21 +135,22 @@ pub fn path() -> std::path::PathBuf {
     std::path::PathBuf::from(home).join(".config/tessel/tesselrc")
 }
 
+pub fn mod_bit(s: &str) -> Option<u64> {
+    Some(match s {
+        "alt" | "option" | "opt" => MOD_ALT,
+        "cmd" | "command" => MOD_CMD,
+        "ctrl" | "control" => MOD_CTRL,
+        "shift" => MOD_SHIFT,
+        _ => return None,
+    })
+}
+
 pub fn parse_modifier(s: &str) -> Option<u64> {
     if s == "off" || s == "none" {
         return Some(0);
     }
-    s.split('+').try_fold(0u64, |m, part| {
-        Some(
-            m | match part.trim() {
-                "alt" | "option" | "opt" => MOD_ALT,
-                "cmd" | "command" => MOD_CMD,
-                "ctrl" | "control" => MOD_CTRL,
-                "shift" => MOD_SHIFT,
-                _ => return None,
-            },
-        )
-    })
+    s.split('+')
+        .try_fold(0u64, |m, part| Some(m | mod_bit(part.trim())?))
 }
 
 impl Config {
@@ -184,8 +185,8 @@ impl Config {
                     .strip_prefix("bind")
                     .is_some_and(|r| r.starts_with(char::is_whitespace) && crate::keys::is_exec(r));
             if !is_hook {
-                // trailing comment: " # ..." (a shell command may contain '#', so not there)
-                if let Some(i) = line.find(" #").or_else(|| line.find("\t#")) {
+                // trailing comment: " # ..." or "\t# ..." (a shell command may contain '#', so not there)
+                if let Some(i) = [line.find(" #"), line.find("\t#")].into_iter().flatten().min() {
                     line = line[..i].trim_end();
                 }
             }
@@ -281,6 +282,22 @@ impl Config {
     }
 }
 
+fn next_rule_kw(s: &str) -> Option<usize> {
+    for (i, c) in s.char_indices() {
+        if !c.is_whitespace() {
+            continue;
+        }
+        let rest = &s[i + c.len_utf8()..];
+        if ["app", "title"].iter().any(|kw| {
+            rest.strip_prefix(kw)
+                .is_some_and(|after| after.starts_with(char::is_whitespace))
+        }) {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// `app <re> [title <re>]` / `title <re>`. A regex runs to the next keyword, so it may contain spaces.
 fn parse_rule(s: &str) -> Result<Rule, String> {
     let mut rule = Rule::default();
@@ -290,11 +307,7 @@ fn parse_rule(s: &str) -> Result<Rule, String> {
             .split_once(char::is_whitespace)
             .ok_or("rule: pattern missing")?;
         let after = after.trim_start();
-        let next = [" app ", " title "]
-            .iter()
-            .filter_map(|k| after.find(k))
-            .min()
-            .unwrap_or(after.len());
+        let next = next_rule_kw(after).unwrap_or(after.len());
         let pat = after[..next].trim();
         if pat.is_empty() {
             return Err("rule: pattern missing".into());
@@ -323,15 +336,19 @@ mod tests {
         let r = parse_rule("title (Settings|About This Mac|Info)$").unwrap();
         assert!(r.matches("Finder", "About This Mac"));
         assert!(!r.matches("Finder", "Documents"));
+        let r = parse_rule("app ^Steam$\ttitle\t!^Steam$").unwrap();
+        assert!(r.matches("Steam", "Friends"));
+        assert!(!r.matches("Steam", "Steam"));
         assert!(parse_rule("app").is_err());
         assert!(parse_rule("bogus x").is_err());
     }
 
     #[test]
     fn comments_and_validation() {
-        let (c2, e2) = Config::parse("bind alt-h focus west # exec later\n");
+        let (c2, e2) = Config::parse("bind alt-h focus west # exec later\ngap 14\t# note #2\n");
         assert!(e2.is_empty(), "{e2:?}");
         assert_eq!(c2.binds[0].action, crate::keys::Action::Tessel("focus west".into()));
+        assert_eq!(c2.gap, 14.0);
         let (c, errs) = Config::parse(
             "gap 12 # between windows\nfloat app ^Calc$   # calc\non_space_change echo a#b # c\ndesktops\ngap NaN\npadding -1\nlayout stack\n",
         );
