@@ -155,7 +155,7 @@ config focuses the window under the pointer without raising it.",
         title: "Your config",
         text: "\
 Everything lives in ~/.config/tessel/tesselrc. After editing it, run `tessel reload`.
-  bind alt-h focus west                   a shortcut for a tessel command
+  bind opt-h focus west                   a shortcut for a tessel command
   bind alt-return exec open -na Terminal  a shortcut for a shell command
   bind ctrl-t app ^Firefox$ key cmd-t     only in one app: send another key
   float app ^Calculator$                  always float an app (or `title <regex>`)
@@ -209,7 +209,7 @@ impl Ui {
     }
 }
 
-/// `shift+alt-h` -> `Shift+Alt+H`.
+/// `shift+opt-h` -> `Shift+Option+H`.
 fn pretty(combo: &str) -> String {
     let (mods, key) = match combo.split_once('-') {
         Some((m, k)) if !m.is_empty() && !k.is_empty() => (m, k),
@@ -232,7 +232,7 @@ fn pretty(combo: &str) -> String {
         .split('+')
         .filter(|m| !m.is_empty())
         .map(|m| match m {
-            "alt" => "Alt".to_string(),
+            "alt" | "opt" | "option" => "Option".to_string(),
             "cmd" => "Cmd".to_string(),
             "ctrl" => "Ctrl".to_string(),
             "shift" => "Shift".to_string(),
@@ -323,7 +323,7 @@ fn truncate_action(action: &str, max: usize) -> String {
     }
 }
 
-/// The shortcuts for a step, grouped by action: "focus west   Alt+H  Alt+←".
+/// The shortcuts for a step, grouped by action: "focus west   Option+H  Option+←".
 fn shortcut_lines(ui: &Ui, prefixes: &[&str]) -> Vec<String> {
     let mut by_action: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for b in bindings() {
@@ -446,7 +446,7 @@ pub fn run() {
             let m = cfg.mouse_modifier;
             if m == 0 {
                 println!();
-                println!("  Mouse dragging is off. Turn it on with `mouse_modifier alt` in your config.");
+                println!("  Mouse dragging is off. Turn it on with `mouse_modifier opt` in your config.");
                 println!("  {}", ui.dim("Press Enter to continue."));
                 if !wait(&Step { wait: Wait::Enter, ..*step }, &input, &ui) {
                     return;
@@ -489,8 +489,8 @@ mod tests {
     use super::*;
     #[test]
     fn pretty_combos() {
-        assert_eq!(pretty("shift+alt-h"), "Shift+Alt+H");
-        assert_eq!(pretty("alt-return"), "Alt+Return");
+        assert_eq!(pretty("shift+opt-h"), "Shift+Option+H");
+        assert_eq!(pretty("alt-return"), "Option+Return");
         assert_eq!(pretty("cmd-left"), "Cmd+←");
         assert_eq!(pretty("f13"), "F13");
         assert_eq!(pretty("cmd--"), "Cmd+-");

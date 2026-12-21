@@ -11,7 +11,7 @@
 //!   float title (Settings|Preferences)$
 //!   float app ^Steam$ title !^Steam$
 //!   on_workspace_change <shell command>   # alias: on_space_change
-//!   mouse_modifier alt        # alt+drag moves, alt+right-drag resizes (off to disable)
+//!   mouse_modifier opt        # option+drag moves, option+right-drag resizes (off to disable)
 //!   focus_follows_mouse on    # focus (without raising) the window under the pointer
 //!   floats_on_top off         # let tiles cover floating windows (default: on)
 //!   hide_corner auto          # where hidden workspaces park windows: auto | left | right
@@ -253,7 +253,7 @@ impl Config {
                 }
                 "mouse_modifier" => match parse_modifier(rest) {
                     Some(m) => c.mouse_modifier = m,
-                    None => err("mouse_modifier: alt|cmd|ctrl|shift (joined with +) or off".into()),
+                    None => err("mouse_modifier: opt|cmd|ctrl|shift (joined with +) or off".into()),
                 },
                 "focus_follows_mouse" => match rest {
                     "on" | "autofocus" | "true" => c.focus_follows_mouse = true,

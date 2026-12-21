@@ -10,7 +10,7 @@ layout dwindle             # new workspaces: dwindle | stack | float
 # tile_workspaces 1 2 3    # only these workspaces tile; the rest float
 
 # ---- mouse ----
-mouse_modifier alt         # alt+drag moves a window, alt+right-drag resizes it (off to disable)
+mouse_modifier opt         # option+drag moves a window, option+right-drag resizes it (off to disable)
 focus_follows_mouse off    # on: focus (without raising) the window under the pointer
 floats_on_top on           # floating windows stay above tiles
 
@@ -26,64 +26,64 @@ float title (Settings|Preferences)$
 
 # ---- keyboard shortcuts ----
 # bind <mods-key> [app <regex>] <tessel command | exec <shell command> | key <mods-key>>
-# mods: alt cmd ctrl shift, joined with +. `tessel keys` lists them with hit counts.
-# Note: alt+letter normally types special characters; bound combos no longer do.
+# mods: opt (Option ⌥) cmd ctrl shift, joined with +. `tessel keys` lists them with hit counts.
+# Note: option+letter normally types special characters; bound combos no longer do.
 
 # focus / swap / resize (vim keys and arrows)
-bind alt-h focus west
-bind alt-j focus south
-bind alt-k focus north
-bind alt-l focus east
-bind alt-left focus west
-bind alt-down focus south
-bind alt-up focus north
-bind alt-right focus east
-bind shift+alt-h swap west
-bind shift+alt-j swap south
-bind shift+alt-k swap north
-bind shift+alt-l swap east
-bind ctrl+alt-h resize west 40
-bind ctrl+alt-j resize south 40
-bind ctrl+alt-k resize north 40
-bind ctrl+alt-l resize east 40
+bind opt-h focus west
+bind opt-j focus south
+bind opt-k focus north
+bind opt-l focus east
+bind opt-left focus west
+bind opt-down focus south
+bind opt-up focus north
+bind opt-right focus east
+bind shift+opt-h swap west
+bind shift+opt-j swap south
+bind shift+opt-k swap north
+bind shift+opt-l swap east
+bind ctrl+opt-h resize west 40
+bind ctrl+opt-j resize south 40
+bind ctrl+opt-k resize north 40
+bind ctrl+opt-l resize east 40
 
 # window state
-bind alt-f zoom
-bind alt-t float
-bind alt-s split
-bind alt-r rotate
-bind alt-e balance
-bind shift+alt-q close
+bind opt-f zoom
+bind opt-t float
+bind opt-s split
+bind opt-r rotate
+bind opt-e balance
+bind shift+opt-q close
 
 # layouts (per workspace)
-bind alt-space layout toggle-float
-bind alt-y layout toggle-stack
+bind opt-space layout toggle-float
+bind opt-y layout toggle-stack
 
-# workspaces: Alt+N shows N, Shift+Alt+N sends the focused window there (you stay)
-bind alt-1 workspace 1
-bind alt-2 workspace 2
-bind alt-3 workspace 3
-bind alt-4 workspace 4
-bind alt-5 workspace 5
-bind alt-6 workspace 6
-bind alt-7 workspace 7
-bind alt-8 workspace 8
-bind alt-9 workspace 9
-bind alt-tab workspace back
-bind shift+alt-1 send 1
-bind shift+alt-2 send 2
-bind shift+alt-3 send 3
-bind shift+alt-4 send 4
-bind shift+alt-5 send 5
-bind shift+alt-6 send 6
-bind shift+alt-7 send 7
-bind shift+alt-8 send 8
-bind shift+alt-9 send 9
+# workspaces: Option+N shows N, Shift+Option+N sends the focused window there (you stay)
+bind opt-1 workspace 1
+bind opt-2 workspace 2
+bind opt-3 workspace 3
+bind opt-4 workspace 4
+bind opt-5 workspace 5
+bind opt-6 workspace 6
+bind opt-7 workspace 7
+bind opt-8 workspace 8
+bind opt-9 workspace 9
+bind opt-tab workspace back
+bind shift+opt-1 send 1
+bind shift+opt-2 send 2
+bind shift+opt-3 send 3
+bind shift+opt-4 send 4
+bind shift+opt-5 send 5
+bind shift+opt-6 send 6
+bind shift+opt-7 send 7
+bind shift+opt-8 send 8
+bind shift+opt-9 send 9
 
 # apps
-bind alt-return exec open -na Terminal
+bind opt-return exec open -na Terminal
 # bind shift+cmd-l exec lockscreen                 # lock the screen (tools/lockscreen.c)
 # bind ctrl-t app (?i)^firefox$ key cmd-t           # app-specific: only while Firefox is in front
 
 # restart tessel
-bind shift+alt-r exec launchctl kickstart -k gui/$(id -u)/io.github.bumblebottom.tessel
+bind shift+opt-r exec launchctl kickstart -k gui/$(id -u)/io.github.bumblebottom.tessel

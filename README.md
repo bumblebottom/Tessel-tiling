@@ -67,23 +67,23 @@ therefore never needs a new grant. Only rebuilding the launcher itself
 
 ## Usage
 
-The default shortcuts (`config/tesselrc.example`) use Alt (Option):
+The default shortcuts (`config/tesselrc.example`) use the Option key (⌥):
 
 | keys | action |
 |---|---|
-| Alt + H/J/K/L or arrows | focus left / down / up / right |
-| Shift+Alt + H/J/K/L | swap with the neighbour |
-| Ctrl+Alt + H/J/K/L | resize (move that edge) |
-| Alt + 1…9 | show workspace N (Alt+Tab: the previous one) |
-| Shift+Alt + 1…9 | send the window to workspace N (you stay) |
-| Alt + F | zoom (full screen within the layout) |
-| Alt + T | float / tile the window |
-| Alt + S / R / E | toggle split direction / rotate / balance |
-| Alt + Space | workspace: tiling ↔ floating |
-| Alt + Y | workspace: tiling ↔ stacked |
-| Shift+Alt + Q | close the window |
-| Alt + Return | new Terminal window |
-| Shift+Alt + R | restart tessel |
+| Option + H/J/K/L or arrows | focus left / down / up / right |
+| Shift+Option + H/J/K/L | swap with the neighbour |
+| Ctrl+Option + H/J/K/L | resize (move that edge) |
+| Option + 1…9 | show workspace N (Option+Tab: the previous one) |
+| Shift+Option + 1…9 | send the window to workspace N (you stay) |
+| Option + F | zoom (full screen within the layout) |
+| Option + T | float / tile the window |
+| Option + S / R / E | toggle split direction / rotate / balance |
+| Option + Space | workspace: tiling ↔ floating |
+| Option + Y | workspace: tiling ↔ stacked |
+| Shift+Option + Q | close the window |
+| Option + Return | new Terminal window |
+| Shift+Option + R | restart tessel |
 
 Everything is also a command:
 
@@ -133,7 +133,7 @@ layout dwindle                 # default layout: dwindle | stack | float
 tile_workspaces 1 2 3          # optional: only these workspaces tile
 float app ^Calculator$         # float rules: app / title regex, "!" negates
 float title (Settings|Preferences)$
-mouse_modifier alt             # alt+drag moves, alt+right-drag resizes (off to disable)
+mouse_modifier opt             # option+drag moves, option+right-drag resizes (off to disable)
 focus_follows_mouse off
 floats_on_top on               # floating windows stay above tiles
 hide_corner auto               # where hidden windows park: auto | left | right
@@ -143,13 +143,13 @@ on_workspace_change <shell command>
 ### Keyboard shortcuts
 
 ```
-bind alt-h focus west                     # a tessel command
-bind alt-return exec open -na Terminal    # a shell command (/bin/sh -c)
+bind opt-h focus west                     # a tessel command
+bind opt-return exec open -na Terminal    # a shell command (/bin/sh -c)
 bind ctrl-t app (?i)^firefox$ key cmd-t   # only in Firefox: send Cmd+T instead
 ```
 
-- A combo is `[mods-]key`, with mods `alt|cmd|ctrl|shift` joined by `+`
-  (`shift+alt-1`). Modifiers must match exactly.
+- A combo is `[mods-]key`, with mods `opt|cmd|ctrl|shift` joined by `+`
+  (`shift+opt-1`; `alt` and `option` work too). Modifiers must match exactly.
 - Letters, digits and punctuation follow your keyboard layout. Named keys: `return
   space tab escape delete left right up down home end pageup pagedown f1`…`f20`, and
   punctuation names such as `minus` or `comma`.

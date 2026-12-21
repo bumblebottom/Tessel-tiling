@@ -4,7 +4,8 @@
 //!   bind cmd-return exec open -na kitty       # a shell command (/bin/sh -c)
 //!   bind ctrl-t app ^Firefox$ key cmd-t       # only in that app: send Cmd+T instead
 //!
-//! A combo is `[mods-]key`: mods are alt|cmd|ctrl|shift joined with `+` (shift+cmd-1).
+//! A combo is `[mods-]key`: mods are opt|cmd|ctrl|shift joined with `+` (shift+cmd-1);
+//! `alt` and `option` also mean Option.
 //! Letters, digits and punctuation follow the current keyboard layout; named keys
 //! (return, space, tab, escape, delete, left, f1..f20, ...) are fixed key codes.
 //! A binding with `app <regex>` applies only while that app is frontmost; if none of a
@@ -201,7 +202,7 @@ pub fn upsert_bind(binds: &mut Vec<Bind>, b: Bind) {
 
 pub fn combo_name(mods: u64, key: &str) -> String {
     let mut s = String::new();
-    for (bit, name) in [(MOD_SHIFT, "shift"), (MOD_CTRL, "ctrl"), (MOD_ALT, "alt"), (MOD_CMD, "cmd")] {
+    for (bit, name) in [(MOD_SHIFT, "shift"), (MOD_CTRL, "ctrl"), (MOD_ALT, "opt"), (MOD_CMD, "cmd")] {
         if mods & bit != 0 {
             if !s.is_empty() {
                 s.push('+');
@@ -494,6 +495,8 @@ mod tests {
     #[test]
     fn combos() {
         assert_eq!(parse_combo("alt-h").unwrap(), (MOD_ALT, "h".into()));
+        assert_eq!(parse_combo("opt-h").unwrap(), (MOD_ALT, "h".into()));
+        assert_eq!(parse_combo("option-h").unwrap(), (MOD_ALT, "h".into()));
         assert_eq!(parse_combo("shift+cmd-1").unwrap(), (MOD_SHIFT | MOD_CMD, "1".into()));
         assert_eq!(parse_combo("cmd-Return").unwrap(), (MOD_CMD, "return".into()));
         assert_eq!(parse_combo("cmd--").unwrap(), (MOD_CMD, "-".into()));
