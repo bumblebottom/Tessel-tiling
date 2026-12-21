@@ -2008,6 +2008,10 @@ fn query_json_escapes_titles() {
     assert!(j.contains(r#""title":"say \"hi\" \\ to\ttab\nline\u0001""#), "{j}");
     assert!(j.starts_with(r#"{"active_workspace":1,"focused":"#), "{j}");
     assert!(j.contains(r#""layout":"dwindle""#), "{j}");
+    // a window reporting a nonsense frame still gives valid JSON
+    s.model.wins.get_mut(&a).unwrap().bounds = rect(f64::NAN, f64::INFINITY, 10.0, 10.0);
+    let j2 = s.model.json();
+    assert!(!j2.contains("NaN") && !j2.contains("inf"), "{j2}");
     // balanced, and no raw control characters
     let depth = j.chars().fold(0i32, |d, c| d + match c { '{' | '[' => 1, '}' | ']' => -1, _ => 0 });
     assert_eq!(depth, 0);

@@ -2191,7 +2191,17 @@ impl Model {
             o.push('"');
             o
         }
-        let rect = |r: Rect| format!(r#"{{"x":{:.0},"y":{:.0},"w":{:.0},"h":{:.0}}}"#, r.x, r.y, r.w, r.h);
+        // JSON has no NaN or infinity: an app reporting one gets 0
+        let num = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let rect = |r: Rect| {
+            format!(
+                r#"{{"x":{:.0},"y":{:.0},"w":{:.0},"h":{:.0}}}"#,
+                num(r.x),
+                num(r.y),
+                num(r.w),
+                num(r.h)
+            )
+        };
         let opt = |v: Option<String>| v.unwrap_or_else(|| "null".into());
         let active = self.active_ws();
         let displays: Vec<String> = self
