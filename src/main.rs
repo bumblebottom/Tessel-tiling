@@ -10,6 +10,7 @@ mod layout;
 mod model;
 mod mouse;
 mod platform;
+mod setup;
 mod sim;
 mod sky;
 mod tour;
@@ -849,6 +850,8 @@ daemon:
 
 getting started:
   tour                            interactive walk-through of every feature
+  setup [--dry-run]               after `brew install`: install Tessel.app, start at login
+  uninstall [--dry-run]           undo setup (keeps your config)
 
 local (no daemon needed):
   daemon                          run the window manager
@@ -880,6 +883,8 @@ fn main() {
         }
         Some("tour") => tour::run(),
         Some("edit") => std::process::exit(edit_config()),
+        Some("setup") => std::process::exit(setup::setup(args.iter().any(|a| a == "--dry-run"))),
+        Some("uninstall") => std::process::exit(setup::uninstall(args.iter().any(|a| a == "--dry-run"))),
         Some("--version") => println!("tessel {}", env!("CARGO_PKG_VERSION")),
         None | Some("-h") | Some("--help") | Some("help") => println!("{HELP}"),
         _ => std::process::exit(client(&args)),
