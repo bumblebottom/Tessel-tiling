@@ -45,8 +45,6 @@ struct Daemon {
     /// What indicators show (`tessel workspaces`); posted when it changes.
     listed: String,
     ffm_last: Option<layout::Wid>,
-    /// When the key behind the command being run was pressed.
-    key_at: Option<f64>,
     /// A workspace switch being timed: (target, when the key was pressed or the command came).
     timing: Option<(usize, f64)>,
 }
@@ -162,7 +160,7 @@ impl Daemon {
         }
     }
 
-    fn command(&mut self, line: &str) -> Result<String, String> {
+    fn command(&mut self, line: &str, key_at: Option<f64>) -> Result<String, String> {
         let mut args: Vec<&str> = line.split_whitespace().collect();
         let mut target = None;
         if args.first() != Some(&"bind") {
@@ -181,6 +179,12 @@ impl Daemon {
                 self.model.set_config(cfg);
                 apply_mouse_settings(&self.model.cfg);
                 keys::set(&self.model.cfg.binds);
+                if !keys::tap_running() && keys::install(key_command) {
+                    log(format!(
+                        "keyboard shortcuts on ({} bindings)",
+                        self.model.cfg.binds.len()
+                    ));
+                }
                 self.pass();
                 return if errs.is_empty() {
                     Ok("config reloaded\n".into())
@@ -222,17 +226,16 @@ impl Daemon {
             }
             _ => {}
         }
-        let started = self.key_at.take().unwrap_or_else(ax::now);
-        if args.first() == Some(&"workspace") {
-            self.plat.landed.clear();
-        }
+        let started = key_at.unwrap_or_else(ax::now);
+        let is_ws = matches!(args.first().copied(), Some("workspace" | "desktop"));
         // the focused window as of now (a hotkey right after a click must act on it)
         self.plat.focus_dirty = true;
         let snap = self.plat.snapshot();
         let before = self.model.active_ws();
         let (res, fx) = self.model.command(&snap, &args, target);
         let after = self.model.active_ws();
-        if args.first() == Some(&"workspace") && after != before {
+        if is_ws && after != before {
+            self.plat.landed.clear();
             self.timing = Some((after, started));
         }
         self.after(fx, &snap);
@@ -397,7 +400,11 @@ fn key_command(line: String) {
 }
 
 fn hook_grab(p: CGPoint) -> Option<(cf::Cf, CGRect)> {
-    with_d(|d| d.grab(p)).flatten()
+    let grabbed = with_d(|d| d.grab(p)).flatten();
+    if grabbed.is_some() {
+        kick(); // ensure a pass observes mouse_down even during a quick drag
+    }
+    grabbed
 }
 fn hook_move(p: CGPoint) {
     *FFM_POINT.lock().unwrap() = Some((p.x, p.y));
@@ -428,13 +435,12 @@ extern "C" fn inbox(_info: *mut c_void) {
     }
     with_d(|d| {
         for (line, at) in keyed {
-            d.key_at = Some(at);
-            if let Err(e) = d.command(&line) {
+            if let Err(e) = d.command(&line, Some(at)) {
                 log(format!("key: {line}: {e}"));
             }
         }
         for (line, reply) in jobs {
-            let _ = reply.send(d.command(&line));
+            let _ = reply.send(d.command(&line, None));
         }
     });
     if platform::has_messages() {
@@ -580,7 +586,6 @@ fn daemon() {
             saved: String::new(),
             listed: String::new(),
             ffm_last: None,
-            key_at: None,
             timing: None,
         })
     });

@@ -123,11 +123,12 @@ pub enum Effect {
         wid: Wid,
         pid: i32,
     },
-    /// Bring a window of another app in front (a raise alone only reorders an app's own
-    /// windows), then give keyboard focus back to `back` without raising it.
+    /// Bring a window of another app in front of `over` (a raise alone only reorders an
+    /// app's own windows), then give keyboard focus back to `back` without raising it.
     Lift {
         wid: Wid,
         pid: i32,
+        over: Wid,
         back: Option<(Wid, i32)>,
     },
     Close {
@@ -1433,30 +1434,53 @@ impl Model {
     /// Cmd-Tab, a focus command) is raised again: without focusing it, so the tile
     /// keeps the keyboard.
     fn keep_floats_on_top(&mut self) {
-        if !self.cfg.floats_on_top {
+        if !self.cfg.floats_on_top || self.follow.is_some() {
             return;
         }
+        // Only lift while a managed window on a shown workspace has focus: activating a
+        // floating app when Spotlight, a menu, or the Desktop is focused would steal focus,
+        // and restoring focus to a hidden-workspace window would be wrong.
+        let Some(bw) = self.focused() else {
+            return;
+        };
+        let back = (bw, self.wins[&bw].pid);
         let now = self.now;
         self.float_raises
             .retain(|w, (t, _)| now - *t < 60.0 && self.wins.contains_key(w));
         let visible = |m: &Model, w: Wid| {
             m.wins.get(&w).is_some_and(|x| {
-                !x.hidden && x.goal.is_none_or(|g| g.kind == GoalKind::Tile) && x.sent.is_none_or(|(_, t)| now - t > 0.3)
+                !x.hidden
+                    && x.goal.is_none_or(|g| g.kind == GoalKind::Tile)
+                    && x.sent.is_none_or(|(_, t)| now - t > 0.3)
                     && m.monitor_showing(x.ws).is_some()
             })
         };
-        let mut raise = vec![];
-        for (i, &f) in self.zorder.iter().enumerate() {
+        // Back to front, at most one lift per pass: preserves relative order among floating
+        // windows and avoids racing concurrent focus/lift calls on separate app workers.
+        for (i, &f) in self.zorder.iter().enumerate().rev() {
             if self.is_laid_out(f) || !visible(self, f) || !self.wins[&f].floating {
                 continue;
             }
             let fb = self.wins[&f].bounds;
-            let covered = self.zorder[..i].iter().any(|&t| {
-                self.is_laid_out(t) && visible(self, t) && self.wins[&t].bounds.overlap_area(&fb) > 100.0
-            });
-            if !covered {
-                continue;
+            let pid = self.wins[&f].pid;
+            let mut over: Option<Wid> = None;
+            let mut other_app = false;
+            for &t in &self.zorder[..i] {
+                if self.is_laid_out(t)
+                    && visible(self, t)
+                    && self.wins[&t].bounds.overlap_area(&fb) > 100.0
+                {
+                    if over.is_none() {
+                        over = Some(t);
+                    }
+                    if self.wins[&t].pid != pid {
+                        other_app = true;
+                    }
+                }
             }
+            let Some(over) = over else {
+                continue;
+            };
             let (last, n) = self.float_raises.get(&f).copied().unwrap_or((f64::MIN, 0));
             if now - last < 1.0 {
                 continue; // the last lift may not have shown up yet (it takes ~0.3 s)
@@ -1475,18 +1499,18 @@ impl Model {
                 continue;
             }
             self.float_raises.insert(f, (now, n));
-            raise.push(f);
-        }
-        // back to front, so floating windows keep their order among themselves; focus
-        // goes back to where it was after the last one
-        let back = self
-            .observed_focus
-            .and_then(|w| self.wins.get(&w).map(|x| (w, x.pid)));
-        let n = raise.len();
-        for (k, f) in raise.into_iter().rev().enumerate() {
-            let pid = self.wins[&f].pid;
-            let back = back.filter(|_| k + 1 == n);
-            self.effects.push(Effect::Lift { wid: f, pid, back });
+            if other_app {
+                self.effects.push(Effect::Lift {
+                    wid: f,
+                    pid,
+                    over,
+                    back: Some(back),
+                });
+            } else {
+                // Only covered by tiles of the same app: AXRaise reorders without touching focus.
+                self.effects.push(Effect::Raise { wid: f, pid });
+            }
+            break;
         }
     }
 
@@ -1683,14 +1707,18 @@ impl Model {
 
     fn parse_ws(&self, a: &str) -> Result<usize, String> {
         let cur = self.active_ws();
-        let max = self.cfg.workspaces.max(
-            self.wss
-                .keys()
-                .copied()
-                .filter(|&n| self.ws_has_windows(n))
-                .max()
-                .unwrap_or(1),
-        );
+        let max = self
+            .cfg
+            .workspaces
+            .max(self.shown.values().copied().max().unwrap_or(1))
+            .max(
+                self.wss
+                    .keys()
+                    .copied()
+                    .filter(|&n| self.ws_has_windows(n))
+                    .max()
+                    .unwrap_or(1),
+            );
         match a {
             "next" | "e+1" | "+1" => Ok(if cur >= max { 1 } else { cur + 1 }),
             "prev" | "e-1" | "-1" => Ok(if cur <= 1 { max } else { cur - 1 }),
@@ -2088,14 +2116,18 @@ impl Model {
     /// followed by `window <id> <app> <title>` lines.
     pub fn listing(&self) -> String {
         let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let max = self.cfg.workspaces.max(
-            self.wss
-                .keys()
-                .copied()
-                .filter(|&n| self.ws_has_windows(n))
-                .max()
-                .unwrap_or(1),
-        );
+        let max = self
+            .cfg
+            .workspaces
+            .max(self.shown.values().copied().max().unwrap_or(1))
+            .max(
+                self.wss
+                    .keys()
+                    .copied()
+                    .filter(|&n| self.ws_has_windows(n))
+                    .max()
+                    .unwrap_or(1),
+            );
         let active = self.active_ws();
         let mut out = String::new();
         for n in 1..=max {

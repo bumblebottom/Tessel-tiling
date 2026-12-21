@@ -1,4 +1,4 @@
-// Locks the screen immediately (same as Ctrl+Cmd+Q). Bound to shift+cmd-l in skhdrc.
+// Locks the screen immediately (same as Ctrl+Cmd+Q). Can be bound in tesselrc.
 // `lockscreen --check` only verifies the private symbol resolves.
 #include <dlfcn.h>
 #include <stdio.h>

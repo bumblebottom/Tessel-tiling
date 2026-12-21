@@ -31,8 +31,15 @@ int tessel_frontmost(char *buf, int len) {
 int tessel_keycode_for_char(uint32_t ch) {
     @autoreleasepool {
         TISInputSourceRef src = TISCopyCurrentKeyboardLayoutInputSource();
+        CFDataRef data = src ? TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) : NULL;
+        // Non-ASCII input methods (e.g. CJK IMEs) have no uchr table; fall back to the
+        // current ASCII-capable keyboard layout before giving up.
+        if (!data) {
+            if (src) CFRelease(src);
+            src = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+            data = src ? TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) : NULL;
+        }
         if (!src) return -1;
-        CFDataRef data = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData);
         int found = -1;
         if (data && CFDataGetLength(data) > 0) {
             const UCKeyboardLayout *layout = (const UCKeyboardLayout *)CFDataGetBytePtr(data);

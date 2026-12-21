@@ -2,3 +2,4 @@ target/
 launcher/tessel-launcher
 harness/harness
 tests/mousectl
+contrib/animations-restore.sh

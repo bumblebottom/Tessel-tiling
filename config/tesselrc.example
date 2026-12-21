@@ -8,6 +8,7 @@ split_ratio 0.5
 workspaces 9               # how many workspaces `tessel workspaces` lists
 layout dwindle             # new workspaces: dwindle | stack | float
 # tile_workspaces 1 2 3    # only these workspaces tile; the rest float
+# hide_corner auto         # where hidden workspaces park windows: auto | left | right
 
 # ---- mouse ----
 mouse_modifier alt         # alt+drag moves a window, alt+right-drag resizes it (off to disable)
