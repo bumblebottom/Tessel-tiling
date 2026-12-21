@@ -4,7 +4,7 @@
 //! promises: tiles never overlap, never leave gaps, hidden workspaces stay off screen.
 #![cfg(test)]
 use crate::config::Config;
-use crate::geom::{rect, Point, Rect};
+use crate::geom::{rect, Dir, Point, Rect};
 use crate::layout::Wid;
 use crate::model::*;
 
@@ -1523,4 +1523,264 @@ fn fuzz_session(seed: u64, steps: usize) {
         "seed {seed}: still sending frames ({extra})\n{}",
         s.model.dump()
     );
+}
+
+// ------------------------------------------------------------ command effects
+//
+// The invariants above (no overlap, no gaps, hidden off screen) hold even when a command
+// silently does nothing. These tests check that every command visibly does what it says,
+// for every window of several layouts (2 to 6 windows, two tree shapes).
+
+/// `n` tiled windows. `shape` 0 always splits the newest window (a spiral); shape 1
+/// splits an earlier one first, for a different tree.
+fn effect_setup(n: usize, shape: usize) -> (Sim, Vec<Wid>) {
+    let mut s = Sim::new(cfg());
+    let mut ws: Vec<Wid> = vec![];
+    for k in 0..n {
+        if shape == 1 && k >= 2 {
+            s.focused = Some(ws[(k * 7) % ws.len()]);
+            s.run(0.1);
+        }
+        ws.push(s.open(&format!("app{k}")));
+        s.run(0.3);
+    }
+    s.run(0.5);
+    s.check(true);
+    (s, ws)
+}
+
+fn frames_of(s: &Sim, ws: &[Wid]) -> Vec<Rect> {
+    ws.iter().map(|&w| s.frame(w)).collect()
+}
+
+const DIRS: [(&str, Dir); 4] = [
+    ("west", Dir::West),
+    ("east", Dir::East),
+    ("north", Dir::North),
+    ("south", Dir::South),
+];
+
+/// Is there a tile on that side of `r` (tiles cover the area, so: not at its edge)?
+fn has_side(r: Rect, a: Rect, d: Dir) -> bool {
+    match d {
+        Dir::West => r.x > a.x + 1.0,
+        Dir::East => r.max_x() < a.max_x() - 1.0,
+        Dir::North => r.y > a.y + 1.0,
+        Dir::South => r.max_y() < a.max_y() - 1.0,
+    }
+}
+
+/// `b` lies on side `d` of `r`.
+fn on_side(r: Rect, b: Rect, d: Dir) -> bool {
+    match d {
+        Dir::West => b.max_x() <= r.x + 1.0,
+        Dir::East => b.x >= r.max_x() - 1.0,
+        Dir::North => b.max_y() <= r.y + 1.0,
+        Dir::South => b.y >= r.max_y() - 1.0,
+    }
+}
+
+fn layouts() -> Vec<(usize, usize)> {
+    (2..=6).flat_map(|n| [(n, 0), (n, 1)]).collect()
+}
+
+#[test]
+fn effect_focus_moves_to_that_side() {
+    for (n, shape) in layouts() {
+        for i in 0..n {
+            for (name, d) in DIRS {
+                let (mut s, ws) = effect_setup(n, shape);
+                let f = ws[i];
+                s.focused = Some(f);
+                s.run(0.1);
+                let (r, a) = (s.frame(f), s.area());
+                let _ = s.cmd(&format!("focus {name}"));
+                s.run(0.2);
+                let now = s.focused.expect("something focused");
+                let ctx = format!("{n} windows shape {shape}, window {i}, focus {name}");
+                if has_side(r, a, d) {
+                    assert_ne!(now, f, "{ctx}: focus didn't move");
+                    assert!(on_side(r, s.frame(now), d), "{ctx}: went the wrong way");
+                } else {
+                    assert_eq!(now, f, "{ctx}: moved at the screen edge");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn effect_swap_moves_the_window_that_way() {
+    for (n, shape) in layouts() {
+        for i in 0..n {
+            for (name, d) in DIRS {
+                let (mut s, ws) = effect_setup(n, shape);
+                let f = ws[i];
+                s.focused = Some(f);
+                s.run(0.1);
+                let (r, a) = (s.frame(f), s.area());
+                let res = s.cmd(&format!("swap {name}"));
+                s.run(0.5);
+                s.check(true);
+                let ctx = format!("{n} windows shape {shape}, window {i}, swap {name}");
+                if has_side(r, a, d) {
+                    assert!(res.is_ok(), "{ctx}: {res:?}");
+                    let b = s.frame(f);
+                    let moved = match d {
+                        Dir::West => b.x < r.x - 1.0,
+                        Dir::East => b.x > r.x + 1.0,
+                        Dir::North => b.y < r.y - 1.0,
+                        Dir::South => b.y > r.y + 1.0,
+                    };
+                    assert!(moved, "{ctx}: {r:?} -> {b:?}");
+                    assert_eq!(s.focused, Some(f), "{ctx}: focus should stay on the window");
+                } else {
+                    assert_eq!(s.frame(f), r, "{ctx}: moved at the screen edge");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn effect_resize_moves_the_boundary_exactly() {
+    const PX: f64 = 60.0;
+    for (n, shape) in layouts() {
+        for i in 0..n {
+            for (name, d) in DIRS {
+                let (mut s, ws) = effect_setup(n, shape);
+                let f = ws[i];
+                s.focused = Some(f);
+                s.run(0.1);
+                let (r, a) = (s.frame(f), s.area());
+                let res = s.cmd(&format!("resize {name} {PX}"));
+                s.run(0.5);
+                s.check(true);
+                let b = s.frame(f);
+                let ctx = format!("{n} windows shape {shape}, window {i}, resize {name}: {r:?} -> {b:?}");
+                let horizontal = matches!(d, Dir::West | Dir::East);
+                // the boundary on side d moves outwards; with none there, the opposite
+                // one moves in the same direction (the tile shrinks)
+                let (edge, other) = (has_side(r, a, d), has_side(r, a, d.opposite()));
+                if !edge && !other {
+                    assert!(res.is_err(), "{ctx}: should say there is nothing to resize");
+                    assert_eq!(b, r, "{ctx}");
+                    continue;
+                }
+                assert!(res.is_ok(), "{ctx}: {res:?}");
+                let close = |x: f64, y: f64| (x - y).abs() <= 1.0;
+                let sign = if matches!(d, Dir::East | Dir::South) { 1.0 } else { -1.0 };
+                let (lo0, hi0, lo1, hi1) = if horizontal {
+                    (r.x, r.max_x(), b.x, b.max_x())
+                } else {
+                    (r.y, r.max_y(), b.y, b.max_y())
+                };
+                let moving_hi = (edge && sign > 0.0) || (!edge && sign < 0.0);
+                // the requested boundary moves exactly PX; the tile's other edge may move
+                // too when it sits inside a nested split (splits keep their ratios)
+                if moving_hi {
+                    assert!(close(hi1, hi0 + sign * PX), "{ctx}");
+                } else {
+                    assert!(close(lo1, lo0 + sign * PX), "{ctx}");
+                }
+                let _ = (lo1, hi1);
+            }
+        }
+    }
+}
+
+#[test]
+fn effect_split_changes_the_windows_shape() {
+    for (n, shape) in layouts() {
+        for i in 0..n {
+            let (mut s, ws) = effect_setup(n, shape);
+            let f = ws[i];
+            s.focused = Some(f);
+            s.run(0.1);
+            let r = s.frame(f);
+            s.cmd("split").unwrap();
+            s.run(0.5);
+            s.check(true);
+            assert_ne!(s.frame(f), r, "{n} windows shape {shape}, window {i}: split did nothing");
+        }
+    }
+}
+
+#[test]
+fn effect_zoom_float_stack_and_send() {
+    for (n, shape) in layouts() {
+        for i in 0..n {
+            let (mut s, ws) = effect_setup(n, shape);
+            let f = ws[i];
+            s.focused = Some(f);
+            s.run(0.1);
+            let before = frames_of(&s, &ws);
+            let ctx = format!("{n} windows shape {shape}, window {i}");
+
+            s.cmd("zoom").unwrap();
+            s.run(0.5);
+            assert_eq!(s.frame(f), s.area(), "{ctx}: zoom");
+            s.cmd("zoom").unwrap();
+            s.run(0.5);
+            assert_eq!(frames_of(&s, &ws), before, "{ctx}: zoom back");
+
+            s.cmd("float").unwrap();
+            s.run(0.5);
+            s.check(true);
+            assert_ne!(s.frame(f), before[i], "{ctx}: float");
+            s.focused = Some(f);
+            s.cmd("float").unwrap();
+            s.run(0.5);
+            s.check(true);
+            assert!(s.frame(f).overlap_area(&s.frame(ws[(i + 1) % n])) < 1.0, "{ctx}: tiled again");
+
+            s.cmd("layout toggle-stack").unwrap();
+            s.run(0.5);
+            for &w in &ws {
+                assert_eq!(s.frame(w), s.area(), "{ctx}: stack");
+            }
+            s.cmd("layout toggle-stack").unwrap();
+            s.run(0.5);
+            s.check(true);
+
+            s.focused = Some(f);
+            s.cmd("send 2").unwrap();
+            s.run(0.5);
+            s.check(true);
+            assert!(s.frame(f).overlap_area(&s.area()) < 1.0, "{ctx}: send left it on screen");
+        }
+    }
+}
+
+#[test]
+fn effect_rotate_mirror_balance_change_the_layout() {
+    for (n, shape) in layouts() {
+        let ctx = format!("{n} windows shape {shape}");
+        for cmd in ["rotate", "mirror", "mirror y"] {
+            let (mut s, ws) = effect_setup(n, shape);
+            let before = frames_of(&s, &ws);
+            // mirroring top-bottom only changes something if windows are stacked, and
+            // left-right only if they are side by side
+            let stacked = before.iter().any(|r| (r.y - before[0].y).abs() > 1.0);
+            let beside = before.iter().any(|r| (r.x - before[0].x).abs() > 1.0);
+            if (cmd == "mirror y" && !stacked) || (cmd == "mirror" && !beside) {
+                continue;
+            }
+            s.cmd(cmd).unwrap();
+            s.run(0.5);
+            s.check(true);
+            assert_ne!(frames_of(&s, &ws), before, "{ctx}: {cmd} did nothing");
+        }
+        let (mut s, ws) = effect_setup(n, shape);
+        let before = frames_of(&s, &ws);
+        s.focused = Some(ws[0]);
+        s.cmd("resize east 80").or_else(|_| s.cmd("resize south 80")).unwrap();
+        s.run(0.5);
+        let resized = frames_of(&s, &ws);
+        assert_ne!(resized, before, "{ctx}: resize did nothing");
+        s.cmd("balance").unwrap();
+        s.run(0.5);
+        s.check(true);
+        assert_ne!(frames_of(&s, &ws), resized, "{ctx}: balance did nothing");
+    }
 }
