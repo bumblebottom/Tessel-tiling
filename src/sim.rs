@@ -1969,3 +1969,47 @@ fn listing_includes_active_empty_workspace_past_config_limit() {
         "active empty workspace 7 missing from listing:\n{listing}"
     );
 }
+
+// ------------------------------------------------------------ change notification, JSON
+
+#[test]
+fn signature_ignores_titles_but_not_moves() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    s.run(0.3);
+    let _b = s.open("b");
+    s.run(0.5);
+    let sig = s.model.signature();
+    // a browser tab or terminal changing its window title: no notification
+    s.win_mut(a).unwrap().title = "something else".into();
+    s.run(0.3);
+    assert_eq!(s.model.wins[&a].title, "something else");
+    assert_eq!(s.model.signature(), sig);
+    assert_ne!(s.model.listing(), s.model.listing_with(false));
+    // a window moving to another workspace: notification
+    s.focused = Some(a);
+    s.cmd("send 3").unwrap();
+    s.run(0.5);
+    assert_ne!(s.model.signature(), sig);
+    // a layout change: notification
+    let sig = s.model.signature();
+    s.cmd("layout toggle-stack").unwrap();
+    s.run(0.3);
+    assert_ne!(s.model.signature(), sig);
+}
+
+#[test]
+fn query_json_escapes_titles() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    s.win_mut(a).unwrap().title = "say \"hi\" \\ to\ttab\nline\u{1}".into();
+    s.run(0.5);
+    let j = s.cmd("query --json").unwrap();
+    assert!(j.contains(r#""title":"say \"hi\" \\ to\ttab\nline\u0001""#), "{j}");
+    assert!(j.starts_with(r#"{"active_workspace":1,"focused":"#), "{j}");
+    assert!(j.contains(r#""layout":"dwindle""#), "{j}");
+    // balanced, and no raw control characters
+    let depth = j.chars().fold(0i32, |d, c| d + match c { '{' | '[' => 1, '}' | ']' => -1, _ => 0 });
+    assert_eq!(depth, 0);
+    assert!(!j.trim_end().chars().any(|c| (c as u32) < 0x20));
+}

@@ -1699,6 +1699,7 @@ impl Model {
                 self.focus_window(w);
                 Ok(String::new())
             }
+            "query" if args.get(1) == Some(&"--json") => Ok(self.json()),
             "query" => Ok(self.dump()),
             "workspaces" | "desktops" => Ok(self.listing()),
             _ => Err(format!("unknown command {cmd:?}")),
@@ -2115,8 +2116,19 @@ impl Model {
     /// Tab-separated, for menu bar plugins: `workspace <n> <1 if active> <1 if shown> <layout>`
     /// followed by `window <id> <app> <title>` lines.
     pub fn listing(&self) -> String {
-        let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let max = self
+        self.listing_with(true)
+    }
+
+    /// What menu bar indicators show, without window titles: tessel posts its change
+    /// notification when this changes (a title changing, e.g. a browser tab, isn't one).
+    pub fn signature(&self) -> String {
+        self.listing_with(false)
+    }
+
+    /// The highest workspace number to list: the configured count, or more if one with
+    /// windows (or a shown one) is higher.
+    fn listed_max(&self) -> usize {
+        self
             .cfg
             .workspaces
             .max(self.shown.values().copied().max().unwrap_or(1))
@@ -2127,10 +2139,14 @@ impl Model {
                     .filter(|&n| self.ws_has_windows(n))
                     .max()
                     .unwrap_or(1),
-            );
+            )
+    }
+
+    pub fn listing_with(&self, titles: bool) -> String {
+        let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
         let active = self.active_ws();
         let mut out = String::new();
-        for n in 1..=max {
+        for n in 1..=self.listed_max() {
             out += &format!(
                 "workspace\t{n}\t{}\t{}\t{}\n",
                 u8::from(n == active),
@@ -2149,10 +2165,81 @@ impl Model {
             ids.sort();
             for w in ids {
                 let x = &self.wins[w];
-                out += &format!("window\t{w}\t{}\t{}\n", clean(&x.app), clean(&x.title));
+                let title = if titles { clean(&x.title) } else { String::new() };
+                out += &format!("window\t{w}\t{}\t{title}\n", clean(&x.app));
             }
         }
         out
+    }
+
+    /// `tessel query --json`: displays, workspaces and windows, for scripts.
+    pub fn json(&self) -> String {
+        fn s(v: &str) -> String {
+            let mut o = String::with_capacity(v.len() + 2);
+            o.push('"');
+            for c in v.chars() {
+                match c {
+                    '"' => o.push_str("\\\""),
+                    '\\' => o.push_str("\\\\"),
+                    '\n' => o.push_str("\\n"),
+                    '\r' => o.push_str("\\r"),
+                    '\t' => o.push_str("\\t"),
+                    c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => o.push(c),
+                }
+            }
+            o.push('"');
+            o
+        }
+        let rect = |r: Rect| format!(r#"{{"x":{:.0},"y":{:.0},"w":{:.0},"h":{:.0}}}"#, r.x, r.y, r.w, r.h);
+        let opt = |v: Option<String>| v.unwrap_or_else(|| "null".into());
+        let active = self.active_ws();
+        let displays: Vec<String> = self
+            .monitors
+            .iter()
+            .map(|m| {
+                format!(
+                    r#"{{"id":{},"workspace":{},"frame":{},"area":{}}}"#,
+                    m.id,
+                    opt(self.shown.get(&m.id).map(|w| w.to_string())),
+                    rect(m.frame),
+                    rect(self.area(m.id))
+                )
+            })
+            .collect();
+        let mut workspaces = vec![];
+        for n in 1..=self.listed_max() {
+            let mut ids: Vec<&Wid> = self.wins.iter().filter(|(_, x)| x.ws == n).map(|(w, _)| w).collect();
+            ids.sort();
+            let windows: Vec<String> = ids
+                .into_iter()
+                .map(|w| {
+                    let x = &self.wins[w];
+                    format!(
+                        r#"{{"id":{w},"pid":{},"app":{},"title":{},"floating":{},"hidden":{},"frame":{}}}"#,
+                        x.pid,
+                        s(&x.app),
+                        s(&x.title),
+                        x.floating || !self.is_laid_out(*w),
+                        x.hidden,
+                        rect(x.bounds)
+                    )
+                })
+                .collect();
+            workspaces.push(format!(
+                r#"{{"workspace":{n},"active":{},"display":{},"layout":{},"windows":[{}]}}"#,
+                n == active,
+                opt(self.monitor_showing(n).map(|m| m.to_string())),
+                s(self.wss.get(&n).map_or(self.cfg.initial_layout(n), |w| w.layout).name()),
+                windows.join(",")
+            ));
+        }
+        format!(
+            "{{\"active_workspace\":{active},\"focused\":{},\"displays\":[{}],\"workspaces\":[{}]}}\n",
+            opt(self.focused().map(|w| w.to_string())),
+            displays.join(","),
+            workspaces.join(",")
+        )
     }
 
     // ------------------------------------------------------------------ persistence

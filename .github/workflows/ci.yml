@@ -2,10 +2,20 @@ name: ci
 on:
   push:
     branches: [main]
+    # documentation-only changes don't need a Mac (free macOS runners are scarce, and a
+    # run GitHub can't find one for counts as failed)
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
   pull_request:
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
+  workflow_dispatch: # run it by hand from the Actions tab
+# a newer push replaces a run still waiting or running, instead of queueing behind it
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

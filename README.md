@@ -119,7 +119,7 @@ tessel layout <dwindle|stack|float|toggle-float|toggle-stack>
 tessel balance | rotate | mirror [x|y]
 tessel show <window id>            # go to that window's workspace and focus it
 tessel tour                        # interactive walk-through of every feature
-tessel reload | query | workspaces | keys | debug <id>
+tessel reload | query [--json] | workspaces | keys | debug <id>
 tessel bind <combo> … | unbind <combo>   # change shortcuts until the next reload
 tessel --window <id> <cmd>         # act on a window other than the focused one
 tessel rescue                      # no daemon needed: bring parked windows back on screen
@@ -205,9 +205,11 @@ defaults write io.github.bumblebottom.tessel.bar show-layout -bool false  # numb
 then quit TesselBar from its menu and run `open -a TesselBar`. Quitting it keeps it
 closed until your next login. `./install.sh --no-bar` skips it.
 
-To build your own: tessel posts the distributed notification `io.github.bumblebottom.tessel.changed`
-whenever workspaces, their windows or layouts change, and `tessel workspaces` prints a
-tab-separated listing (see `bar/main.swift`). `contrib/swiftbar-space.sh` is a ready-made
+To build your own: tessel posts the distributed notification
+`io.github.bumblebottom.tessel.changed` whenever workspaces, layouts or the windows on
+them change (not for a window's title alone). `tessel workspaces` prints a tab-separated
+listing (see `bar/main.swift`), and `tessel query --json` the full state.
+`contrib/swiftbar-space.sh` is a ready-made
 [SwiftBar](https://github.com/swiftbar/SwiftBar) plugin (refresh it on switch via
 `on_workspace_change open -g "swiftbar://refreshplugin?name=swiftbar-space"` or a
 SwiftBar schedule suffix).

@@ -43,7 +43,8 @@ struct Daemon {
     plat: platform::Platform,
     busy_until: f64,
     saved: String,
-    /// What indicators show (`tessel workspaces`); posted when it changes.
+    /// What indicators show (`tessel workspaces` without window titles); the change
+    /// notification is posted when it changes.
     listed: String,
     ffm_last: Option<layout::Wid>,
     /// A workspace switch being timed: (target, when the key was pressed or the command came).
@@ -164,7 +165,7 @@ impl Daemon {
                 self.saved = state;
             }
         }
-        let listed = self.model.listing();
+        let listed = self.model.signature();
         if listed != self.listed {
             self.listed = listed;
             platform::notify_changed();
@@ -847,7 +848,7 @@ config (~/.config/tessel/tesselrc; tessel reloads it whenever it's saved):
   reload                          re-read it now and show any problems
 
 daemon:
-  query                           workspaces, trees, windows
+  query [--json]                  workspaces, trees, windows (--json: for scripts)
   workspaces                      tab-separated listing for menu bar plugins
   keys                            keyboard shortcuts (bind lines) and how often each fired
   bind <combo> [app <re>] <action> add a shortcut until the next reload (see tesselrc)
