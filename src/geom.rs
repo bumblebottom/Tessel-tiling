@@ -81,8 +81,8 @@ pub enum Dir {
 impl Dir {
     pub fn parse(s: &str) -> Option<Dir> {
         match s {
-            "west" | "left" | "l" | "h" => Some(Dir::West),
-            "east" | "right" | "r" => Some(Dir::East),
+            "west" | "left" | "h" => Some(Dir::West),
+            "east" | "right" | "r" | "l" => Some(Dir::East),
             "north" | "up" | "u" | "k" => Some(Dir::North),
             "south" | "down" | "d" | "j" => Some(Dir::South),
             _ => None,
@@ -159,6 +159,26 @@ mod tests {
         assert_eq!(neighbor(from, Dir::South, &rs), Some(3));
         assert_eq!(neighbor(from, Dir::West, &rs), None);
         assert_eq!(neighbor(from, Dir::North, &rs), None);
+    }
+
+    #[test]
+    fn dir_parse() {
+        assert_eq!(Dir::parse("west"), Some(Dir::West));
+        assert_eq!(Dir::parse("left"), Some(Dir::West));
+        assert_eq!(Dir::parse("h"), Some(Dir::West));
+        assert_eq!(Dir::parse("east"), Some(Dir::East));
+        assert_eq!(Dir::parse("right"), Some(Dir::East));
+        assert_eq!(Dir::parse("r"), Some(Dir::East));
+        assert_eq!(Dir::parse("l"), Some(Dir::East));
+        assert_eq!(Dir::parse("north"), Some(Dir::North));
+        assert_eq!(Dir::parse("up"), Some(Dir::North));
+        assert_eq!(Dir::parse("u"), Some(Dir::North));
+        assert_eq!(Dir::parse("k"), Some(Dir::North));
+        assert_eq!(Dir::parse("south"), Some(Dir::South));
+        assert_eq!(Dir::parse("down"), Some(Dir::South));
+        assert_eq!(Dir::parse("d"), Some(Dir::South));
+        assert_eq!(Dir::parse("j"), Some(Dir::South));
+        assert_eq!(Dir::parse("nope"), None);
     }
 
     #[test]

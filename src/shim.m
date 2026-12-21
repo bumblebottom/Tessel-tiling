@@ -34,9 +34,9 @@ int tessel_keycode_for_char(uint32_t ch) {
         if (!src) return -1;
         CFDataRef data = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData);
         int found = -1;
-        if (data) {
+        if (data && CFDataGetLength(data) > 0) {
             const UCKeyboardLayout *layout = (const UCKeyboardLayout *)CFDataGetBytePtr(data);
-            for (UInt16 code = 0; code < 128 && found < 0; code++) {
+            for (UInt16 code = 0; layout && code < 128 && found < 0; code++) {
                 UInt32 dead = 0;
                 UniChar out[4];
                 UniCharCount n = 0;

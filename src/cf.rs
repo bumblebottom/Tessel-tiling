@@ -28,7 +28,9 @@ impl Cf {
 
 impl Clone for Cf {
     fn clone(&self) -> Self {
-        unsafe { CFRetain(self.0) };
+        if !self.0.is_null() {
+            unsafe { CFRetain(self.0) };
+        }
         Cf(self.0)
     }
 }
@@ -64,7 +66,14 @@ pub fn to_string(s: CFTypeRef) -> Option<String> {
             return None;
         }
         let len = CFStringGetLength(s);
-        let max = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1;
+        if len < 0 {
+            return None;
+        }
+        let max = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8);
+        if max < 0 {
+            return None;
+        }
+        let max = max + 1;
         let mut buf = vec![0u8; max as usize];
         if CFStringGetCString(s, buf.as_mut_ptr(), max, kCFStringEncodingUTF8) == 0 {
             return None;

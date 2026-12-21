@@ -14,12 +14,12 @@
 //! callback only looks the key up, then hands the action off (tessel commands to the
 //! main loop, shell commands and synthetic keys to a short-lived thread).
 use crate::cf::Cf;
-use crate::config::{Matcher, MOD_ALT, MOD_CMD, MOD_CTRL, MOD_SHIFT};
+use crate::config::{mod_bit, Matcher, MOD_ALT, MOD_CMD, MOD_CTRL, MOD_SHIFT};
 use crate::ffi::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Marks the key events tessel posts itself (`key` actions), so the tap lets them by.
 const MAGIC: i64 = 0x007e_55e1;
@@ -85,16 +85,6 @@ const ANSI: &[(char, u16)] = &[
     ('j', 38), ('\'', 39), ('k', 40), (';', 41), ('\\', 42), (',', 43), ('/', 44),
     ('n', 45), ('m', 46), ('.', 47), ('`', 50),
 ];
-
-fn mod_bit(s: &str) -> Option<u64> {
-    Some(match s {
-        "alt" | "opt" | "option" => MOD_ALT,
-        "cmd" | "command" => MOD_CMD,
-        "ctrl" | "control" => MOD_CTRL,
-        "shift" => MOD_SHIFT,
-        _ => return None,
-    })
-}
 
 /// `shift+cmd-1` -> (mods, "1"). The key name is lowercased.
 pub fn parse_combo(s: &str) -> Result<(u64, String), String> {
@@ -177,6 +167,9 @@ pub fn parse_bind(s: &str) -> Result<Bind, String> {
             Action::Exec(cmd.to_string())
         }
         Some("key") => {
+            if words.len() > 2 {
+                return Err(format!("bind {combo}: unexpected extra argument {:?}", words[2]));
+            }
             let target = words.get(1).ok_or(format!("bind {combo}: key needs a combo"))?;
             let (m, k) = parse_combo(target)?;
             Action::Key(m, k)
@@ -192,6 +185,18 @@ pub fn parse_bind(s: &str) -> Result<Bind, String> {
         }
     };
     Ok(Bind { mods, key, app, action })
+}
+
+/// Add or replace a runtime binding with the same (mods, key, app) so it is never
+/// shadowed by an earlier entry.
+pub fn upsert_bind(binds: &mut Vec<Bind>, b: Bind) {
+    let app = b.app.as_ref().map(|m| m.to_string());
+    binds.retain(|o| {
+        !(o.mods == b.mods
+            && o.key == b.key
+            && o.app.as_ref().map(|m| m.to_string()) == app)
+    });
+    binds.push(b);
 }
 
 pub fn combo_name(mods: u64, key: &str) -> String {
@@ -228,7 +233,17 @@ static SEEN: AtomicUsize = AtomicUsize::new(0);
 /// Where tessel commands go (the daemon queues them for its main loop).
 static RUN: Mutex<Option<fn(String)>> = Mutex::new(None);
 /// PATH for shell commands (launchd gives the daemon only the system dirs).
-static PATH: RwLock<String> = RwLock::new(String::new());
+static PATH: OnceLock<String> = OnceLock::new();
+
+fn shell_path() -> &'static str {
+    PATH.get_or_init(|| {
+        let home = std::env::var("HOME").unwrap_or_default();
+        format!(
+            "{home}/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:{}",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into())
+        )
+    })
+}
 
 extern "C" {
     fn tessel_frontmost(buf: *mut u8, len: i32) -> i32;
@@ -236,36 +251,34 @@ extern "C" {
 }
 
 /// Key code on the current layout. Main thread (reads the input source).
-fn keycode(key: &str) -> Option<u16> {
+fn keycode(key: &str, cache: &mut HashMap<char, Option<u16>>) -> Option<u16> {
     if let Some((_, c)) = NAMED.iter().find(|(n, _)| *n == key) {
         return Some(*c);
     }
     let ch = key.chars().next()?;
-    let c = unsafe { tessel_keycode_for_char(ch as u32) };
-    if c >= 0 {
-        return Some(c as u16);
-    }
-    ansi_code(key)
+    *cache.entry(ch).or_insert_with(|| {
+        let c = unsafe { tessel_keycode_for_char(ch as u32) };
+        if c >= 0 {
+            Some(c as u16)
+        } else {
+            ansi_code(key)
+        }
+    })
 }
 
 /// Install a new set of bindings (config load / reload / keyboard layout change).
 /// Main thread.
 pub fn set(binds: &[Bind]) {
-    if PATH.read().unwrap().is_empty() {
-        let home = std::env::var("HOME").unwrap_or_default();
-        *PATH.write().unwrap() = format!(
-            "{home}/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:{}",
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into())
-        );
-    }
+    let _ = shell_path();
+    let mut cache = HashMap::new();
     let mut t: Table = HashMap::new();
     for b in binds {
-        let Some(code) = keycode(&b.key) else {
+        let Some(code) = keycode(&b.key, &mut cache) else {
             crate::log(format!("keys: no key for {:?} on this keyboard layout", b.key));
             continue;
         };
         let send = match &b.action {
-            Action::Key(_, k) => match keycode(k) {
+            Action::Key(_, k) => match keycode(k, &mut cache) {
                 Some(c) => Some(c),
                 None => {
                     crate::log(format!("keys: no key for {k:?} on this keyboard layout"));
@@ -397,21 +410,27 @@ fn dispatch(e: &Entry) {
 /// Run a shell command without waiting (key bindings and hooks). It gets ~/.local/bin
 /// and Homebrew on PATH, its own process group (apps it starts, such as kitty, must
 /// outlive a tessel restart: launchd kills tessel's group), and the log as stderr.
+/// Spawning itself runs on a background thread so event tap callbacks never block on fork/exec.
 pub fn spawn_shell(cmd: &str) {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    let path = PATH.read().unwrap().clone();
-    let mut c = Command::new("/bin/sh");
-    c.arg("-c").arg(cmd).stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
-    if !path.is_empty() {
-        c.env("PATH", path);
-    }
-    match c.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || child.wait()); // reap
+    let cmd = cmd.to_string();
+    let path = shell_path();
+    std::thread::spawn(move || {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c")
+            .arg(&cmd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .process_group(0)
+            .env("PATH", path);
+        match c.spawn() {
+            Ok(mut child) => {
+                let _ = child.wait(); // reap
+            }
+            Err(e) => crate::log(format!("cannot run {cmd:?}: {e}")),
         }
-        Err(e) => crate::log(format!("cannot run {cmd:?}: {e}")),
-    }
+    });
 }
 
 fn post_key(code: u16, mods: u64) {
@@ -452,12 +471,17 @@ pub fn install(run: fn(String)) -> bool {
             let _ = tx.send(false);
             return;
         };
-        let src = CFMachPortCreateRunLoopSource(std::ptr::null(), tap.0, 0);
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);
+        let Some(src) = Cf::own(CFMachPortCreateRunLoopSource(std::ptr::null(), tap.0, 0)) else {
+            let _ = tx.send(false);
+            return;
+        };
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), src.0, kCFRunLoopCommonModes);
+        drop(src);
         CGEventTapEnable(tap.0, true);
         TAP.store(tap.0 as usize, Ordering::SeqCst);
         let _ = tx.send(true);
         CFRunLoopRun();
+        TAP.store(0, Ordering::SeqCst);
         drop(tap);
     });
     rx.recv().unwrap_or(false)
@@ -496,11 +520,21 @@ mod tests {
         assert!(parse_bind("alt-h").is_err());
         assert!(parse_bind("alt-h exec").is_err());
         assert!(parse_bind("alt-h app").is_err());
+        assert!(parse_bind("ctrl-t key cmd-t extra").is_err());
         // tabs, and the command kept exactly as written
         let b = parse_bind("cmd-e\texec\topen  'a b' # not a comment").unwrap();
         assert_eq!(b.action, Action::Exec("open  'a b' # not a comment".into()));
         assert!(is_exec("cmd-e exec open ~") && is_exec("ctrl-t app ^X$ exec y"));
         assert!(!is_exec("alt-h focus west # exec later") && !is_exec("alt-h"));
+        // runtime upsert replaces matching (mods, key, app) without touching others
+        let mut bs = vec![
+            parse_bind("alt-h focus west").unwrap(),
+            parse_bind("alt-h app ^Foo$ key cmd-h").unwrap(),
+        ];
+        upsert_bind(&mut bs, parse_bind("alt-h focus east").unwrap());
+        assert_eq!(bs.len(), 2);
+        assert!(bs.iter().any(|b| b.app.is_none() && b.action == Action::Tessel("focus east".into())));
+        assert!(bs.iter().any(|b| b.app.is_some()));
     }
 
     #[test]

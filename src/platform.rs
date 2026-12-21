@@ -36,8 +36,9 @@ pub fn monitors() -> Vec<Monitor> {
     let mut ids = [0u32; 16];
     let mut fr = [0f64; 64];
     let mut vis = [0f64; 64];
-    let n = unsafe { tessel_screens(ids.as_mut_ptr(), fr.as_mut_ptr(), vis.as_mut_ptr(), 16) }
-        .max(0) as usize;
+    let n = (unsafe { tessel_screens(ids.as_mut_ptr(), fr.as_mut_ptr(), vis.as_mut_ptr(), 16) }
+        .max(0) as usize)
+        .min(16);
     (0..n)
         .map(|i| Monitor {
             id: ids[i],
@@ -60,8 +61,8 @@ pub fn app_name(pid: i32) -> String {
 // ---------------------------------------------------------------------- workers
 
 enum Job {
-    /// Create the app's observer (app-level notifications).
-    Observe(AXObserverCallback),
+    /// Create the app's observer (app-level notifications) and watch already-resolved windows.
+    Observe(AXObserverCallback, Vec<Cf>),
     /// Find these windows' AX elements and details (window server frames, for apps
     /// whose elements don't tell their window id).
     Resolve(Vec<(Wid, CGRect)>),
@@ -78,7 +79,7 @@ enum Job {
 }
 
 pub enum Msg {
-    Observer(i32, Option<Cf>),
+    Observer(i32, bool),
     Resolved {
         pid: i32,
         wid: Wid,
@@ -106,6 +107,10 @@ pub fn take_messages() -> Vec<Msg> {
     std::mem::take(&mut *OUTBOX.lock().unwrap())
 }
 
+pub fn has_messages() -> bool {
+    !OUTBOX.lock().unwrap().is_empty()
+}
+
 fn worker(pid: i32, rx: Receiver<Job>) {
     let app = ax::app(pid);
     let mut obs: Option<Cf> = None;
@@ -115,14 +120,7 @@ fn worker(pid: i32, rx: Receiver<Job>) {
         while let Ok(j) = rx.try_recv() {
             if let Job::Frame { wid, .. } = &j {
                 let w = *wid;
-                // superseded by a newer frame: report it done so it isn't counted in flight
-                for b in batch.iter() {
-                    if let Job::Frame { wid, seq, .. } = b {
-                        if *wid == w {
-                            post(Msg::Applied(*wid, *seq));
-                        }
-                    }
-                }
+                // superseded by a newer frame (main thread already overwrote inflight seq)
                 batch.retain(|b| !matches!(b, Job::Frame { wid, .. } if *wid == w));
             }
             batch.push(j);
@@ -142,11 +140,16 @@ fn worker(pid: i32, rx: Receiver<Job>) {
         }
         for job in batch {
             match job {
-                Job::Observe(cb) => {
+                Job::Observe(cb, existing) => {
                     if obs.is_none() && !ax::is_slow(pid) {
                         obs = ax::observe_app(pid, cb);
+                        if let Some(o) = obs.as_ref() {
+                            for el in existing {
+                                ax::watch_window(o, &el);
+                            }
+                        }
                     }
-                    post(Msg::Observer(pid, obs.clone()));
+                    post(Msg::Observer(pid, obs.is_some()));
                 }
                 Job::Resolve(wanted) => resolve(pid, &app, obs.as_ref(), wanted),
                 Job::Frame {
@@ -371,10 +374,16 @@ impl Platform {
             return;
         }
         let t = ax::now();
+        let existing: Vec<Cf> = self
+            .wins
+            .values()
+            .filter(|w| w.pid == pid)
+            .map(|w| w.el.clone())
+            .collect();
         if let Some(a) = self.apps.get_mut(&pid) {
             if !a.observed && !a.observing && t >= a.next_observe {
                 a.observing = true;
-                let _ = a.tx.send(Job::Observe(self.callback));
+                let _ = a.tx.send(Job::Observe(self.callback, existing));
             }
             if a.name.is_empty() {
                 a.name = app_name(pid);
@@ -389,7 +398,7 @@ impl Platform {
         {
             return;
         }
-        let _ = tx.send(Job::Observe(self.callback));
+        let _ = tx.send(Job::Observe(self.callback, existing));
         self.apps.insert(
             pid,
             App {
@@ -406,36 +415,42 @@ impl Platform {
     pub fn forget_app(&mut self, pid: i32) {
         self.apps.remove(&pid); // dropping the sender ends its worker
         let gone: Vec<Wid> = self
-            .wins
+            .pid_of
             .iter()
-            .filter(|(_, w)| w.pid == pid)
+            .filter(|(_, &p)| p == pid)
             .map(|(&w, _)| w)
             .collect();
         for w in gone {
             self.inflight.remove(&w);
+            self.resolving.remove(&w);
+            self.not_found.remove(&w);
+            self.ignored.remove(&w);
+            self.gone.remove(&w);
         }
         self.wins.retain(|_, w| w.pid != pid);
         self.pid_of.retain(|_, p| *p != pid);
         ax::forget_slow(pid);
     }
 
-    fn send(&mut self, pid: i32, job: Job) {
+    fn send(&mut self, pid: i32, job: Job) -> bool {
         self.ensure_app(pid);
         if let Some(a) = self.apps.get(&pid) {
-            if a.tx.send(job).is_err() {
-                self.apps.remove(&pid);
+            if a.tx.send(job).is_ok() {
+                return true;
             }
+            self.apps.remove(&pid);
         }
+        false
     }
 
     pub fn handle_messages(&mut self) {
         let t = ax::now();
         for m in take_messages() {
             match m {
-                Msg::Observer(pid, obs) => {
+                Msg::Observer(pid, ok) => {
                     if let Some(a) = self.apps.get_mut(&pid) {
                         a.observing = false;
-                        a.observed = obs.is_some();
+                        a.observed = ok;
                         a.next_observe = t + 2.0;
                     }
                 }
@@ -514,6 +529,9 @@ impl Platform {
     /// Which of our windows an AX element is (for notifications about dying windows,
     /// whose window id may no longer be readable).
     pub fn wid_for_element(&self, el: AXUIElementRef) -> Option<Wid> {
+        if el.is_null() {
+            return None;
+        }
         let mut wid = 0u32;
         if unsafe { _AXUIElementGetWindow(el, &mut wid) } == kAXErrorSuccess && wid != 0 {
             return Some(wid);
@@ -567,6 +585,10 @@ impl Platform {
         self.last_focus_read = t;
         self.focus_dirty = false;
         let Some(pid) = sky::front_pid() else { return };
+        if self.sandbox.is_some_and(|s| s != pid) {
+            self.focused = None;
+            return;
+        }
         if pid == self.self_pid || ax::is_slow(pid) {
             return;
         }
@@ -594,7 +616,7 @@ impl Platform {
         let mut seen = HashSet::new();
         let mut windows = vec![];
         let mut pending = vec![];
-        let mut lookups: HashMap<i32, Vec<Wid>> = HashMap::new();
+        let mut lookups: HashMap<i32, Vec<(Wid, CGRect)>> = HashMap::new();
         let listed: Vec<Wid> = active
             .iter()
             .flat_map(|sid| sky::space_windows(*sid))
@@ -673,16 +695,20 @@ impl Platform {
             if ax::is_slow(pid) {
                 continue;
             }
+            let Some(b) = sky::window_bounds(wid) else {
+                continue;
+            };
             self.resolving.insert(wid, t);
-            lookups.entry(pid).or_default().push(wid);
+            lookups.entry(pid).or_default().push((wid, b));
             pending.push(wid);
         }
-        for (pid, wids) in lookups {
-            let frames = wids
-                .into_iter()
-                .filter_map(|w| sky::window_bounds(w).map(|b| (w, b)))
-                .collect();
-            self.send(pid, Job::Resolve(frames));
+        for (pid, frames) in lookups {
+            let wids: Vec<Wid> = frames.iter().map(|&(w, _)| w).collect();
+            if !self.send(pid, Job::Resolve(frames)) {
+                for w in wids {
+                    self.resolving.remove(&w);
+                }
+            }
         }
         if t - self.last_prune > 3.0 {
             self.last_prune = t;
@@ -708,11 +734,12 @@ impl Platform {
 
     /// Forget windows that no longer exist anywhere.
     fn prune(&mut self) {
-        let alive = |w: &Wid| sky::window_bounds(*w).is_some();
+        let mut cache: HashMap<Wid, bool> = HashMap::new();
+        let mut alive = |w: &Wid| *cache.entry(*w).or_insert_with(|| sky::window_bounds(*w).is_some());
         self.wins.retain(|w, _| alive(w));
         self.pid_of.retain(|w, _| alive(w));
         self.not_found.retain(|w, _| alive(w));
-        self.ignored.retain(alive);
+        self.ignored.retain(|w| alive(w));
         self.resolving.retain(|w, _| alive(w));
         self.inflight.retain(|w, _| alive(w));
         // a minimized window comes back with Deminiaturized; a destroyed one vanishes. Keep
@@ -776,9 +803,8 @@ impl Platform {
                         },
                     };
                     self.seq += 1;
-                    self.inflight.insert(wid, self.seq);
                     let seq = self.seq;
-                    self.send(
+                    if self.send(
                         pid,
                         Job::Frame {
                             wid,
@@ -787,7 +813,9 @@ impl Platform {
                             resize,
                             seq,
                         },
-                    );
+                    ) {
+                        self.inflight.insert(wid, seq);
+                    }
                 }
                 Effect::Focus { wid, pid } => {
                     sky::focus_window(pid, wid);
@@ -831,7 +859,16 @@ impl Platform {
     /// Before exit: apply frames synchronously (bounded), so nothing stays parked.
     pub fn apply_now(&mut self, fx: &[Effect]) {
         for e in fx {
-            if let Effect::Frame { wid, rect, .. } = e {
+            if let Effect::Frame {
+                wid,
+                pid,
+                rect,
+                resize,
+            } = e
+            {
+                // slow apps too: bringing every parked window back matters more than a
+                // quick exit (each call is bounded by the global AX timeout)
+                let _ = pid;
                 let Some(el) = self.wins.get(wid).map(|x| x.el.clone()) else {
                     continue;
                 };
@@ -842,13 +879,15 @@ impl Platform {
                         y: rect.y,
                     },
                 );
-                ax::set_size(
-                    &el,
-                    CGSize {
-                        width: rect.w,
-                        height: rect.h,
-                    },
-                );
+                if *resize {
+                    ax::set_size(
+                        &el,
+                        CGSize {
+                            width: rect.w,
+                            height: rect.h,
+                        },
+                    );
+                }
             }
         }
     }

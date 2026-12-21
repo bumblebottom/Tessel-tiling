@@ -3,7 +3,6 @@
 #![allow(
     non_upper_case_globals,
     non_snake_case,
-    dead_code,
     clippy::missing_safety_doc
 )]
 
@@ -14,7 +13,6 @@ pub type CFStringRef = CFTypeRef;
 pub type CFArrayRef = CFTypeRef;
 pub type CFDictionaryRef = CFTypeRef;
 pub type CFNumberRef = CFTypeRef;
-pub type CFDataRef = CFTypeRef;
 pub type CFRunLoopRef = CFTypeRef;
 pub type CFRunLoopSourceRef = CFTypeRef;
 pub type CFRunLoopTimerRef = CFTypeRef;
@@ -26,7 +24,6 @@ pub type AXObserverRef = CFTypeRef;
 pub type AXValueRef = CFTypeRef;
 pub type AXError = i32;
 pub type CGWindowID = u32;
-pub type CGDirectDisplayID = u32;
 pub type Cid = i32;
 
 pub const kAXErrorSuccess: AXError = 0;
@@ -37,11 +34,9 @@ pub const kAXValueCGPointType: u32 = 1;
 pub const kAXValueCGSizeType: u32 = 2;
 pub const kCFStringEncodingUTF8: u32 = 0x0800_0100;
 // CFNumberType is CF_ENUM(CFIndex, ...): 64-bit
-pub const kCFNumberSInt32Type: CFIndex = 3;
 pub const kCFNumberSInt64Type: CFIndex = 4;
 pub const kCFNumberDoubleType: CFIndex = 13;
 
-pub const kCGWindowListOptionAll: u32 = 0;
 pub const kCGWindowListOptionOnScreenOnly: u32 = 1;
 pub const kCGWindowListExcludeDesktopElements: u32 = 1 << 4;
 
@@ -146,7 +141,6 @@ extern "C" {
     pub fn CFArrayGetCount(a: CFArrayRef) -> CFIndex;
     pub fn CFArrayGetValueAtIndex(a: CFArrayRef, i: CFIndex) -> CFTypeRef;
     pub fn CFDictionaryGetValue(d: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
-    pub fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, len: CFIndex) -> CFDataRef;
 
     pub fn CFRunLoopGetMain() -> CFRunLoopRef;
     pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
@@ -199,23 +193,12 @@ extern "C" {
     pub fn AXUIElementPerformAction(el: AXUIElementRef, action: CFStringRef) -> AXError;
     pub fn AXUIElementGetPid(el: AXUIElementRef, pid: *mut i32) -> AXError;
     pub fn AXUIElementSetMessagingTimeout(el: AXUIElementRef, secs: f32) -> AXError;
-    pub fn AXUIElementCopyElementAtPosition(
-        app: AXUIElementRef,
-        x: f32,
-        y: f32,
-        out: *mut AXUIElementRef,
-    ) -> AXError;
     pub fn AXObserverCreate(pid: i32, cb: AXObserverCallback, out: *mut AXObserverRef) -> AXError;
     pub fn AXObserverAddNotification(
         o: AXObserverRef,
         el: AXUIElementRef,
         n: CFStringRef,
         refcon: *mut c_void,
-    ) -> AXError;
-    pub fn AXObserverRemoveNotification(
-        o: AXObserverRef,
-        el: AXUIElementRef,
-        n: CFStringRef,
     ) -> AXError;
     pub fn AXObserverGetRunLoopSource(o: AXObserverRef) -> CFRunLoopSourceRef;
     pub fn AXValueCreate(ty: u32, ptr: *const c_void) -> AXValueRef;
@@ -224,7 +207,6 @@ extern "C" {
 
     // private but long-stable; used by every macOS tiler
     pub fn _AXUIElementGetWindow(el: AXUIElementRef, wid: *mut CGWindowID) -> AXError;
-    pub fn _AXUIElementCreateWithRemoteToken(data: CFDataRef) -> AXUIElementRef;
 
     // Carbon process manager (deprecated, still present)
     pub fn GetProcessForPID(pid: i32, psn: *mut ProcessSerialNumber) -> i32;
@@ -233,25 +215,14 @@ extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    pub static kCGWindowNumber: CFStringRef;
-    pub static kCGWindowOwnerPID: CFStringRef;
     pub static kCGWindowOwnerName: CFStringRef;
     pub static kCGWindowLayer: CFStringRef;
-    pub static kCGWindowBounds: CFStringRef;
     pub static kCGWindowAlpha: CFStringRef;
-    pub static kCGWindowIsOnscreen: CFStringRef;
 
     pub fn CGWindowListCopyWindowInfo(option: u32, rel: CGWindowID) -> CFArrayRef;
-    pub fn CGRectMakeWithDictionaryRepresentation(d: CFDictionaryRef, r: *mut CGRect) -> u8;
-    pub fn CGMainDisplayID() -> CGDirectDisplayID;
-    pub fn CGDisplayBounds(d: CGDirectDisplayID) -> CGRect;
-    pub fn CGGetActiveDisplayList(max: u32, out: *mut CGDirectDisplayID, count: *mut u32) -> i32;
-    pub fn CGDisplayCreateUUIDFromDisplayID(d: CGDirectDisplayID) -> CFTypeRef;
     pub fn CGEventCreate(src: CFTypeRef) -> CFTypeRef;
     pub fn CGEventGetLocation(e: CFTypeRef) -> CGPoint;
-    pub fn CGWarpMouseCursorPosition(p: CGPoint) -> i32;
     pub fn CGEventSourceButtonState(state: i32, button: u32) -> u8;
-    pub fn CGEventSourceFlagsState(state: i32) -> u64;
 }
 
 pub type CGEventTapCallBack = extern "C" fn(
@@ -290,9 +261,7 @@ extern "C" {
     ) -> CFTypeRef;
     pub fn CGEventTapEnable(tap: CFTypeRef, enable: bool);
     pub fn CGEventCreateKeyboardEvent(src: CFTypeRef, key: u16, down: bool) -> CFTypeRef;
-    pub fn CGEventCreateMouseEvent(src: CFTypeRef, ty: u32, p: CGPoint, button: u32) -> CFTypeRef;
     pub fn CGEventSetFlags(e: CFTypeRef, flags: u64);
-    pub fn CGEventSourceCreate(state: i32) -> CFTypeRef;
     pub fn CGEventPost(tap: u32, e: CFTypeRef);
     pub fn CGEventGetFlags(e: CFTypeRef) -> u64;
     pub fn CGEventGetIntegerValueField(e: CFTypeRef, field: u32) -> i64;
@@ -317,11 +286,7 @@ extern "C" {
         wcid: *mut Cid,
     ) -> i32;
     pub fn SLSMainConnectionID() -> Cid;
-    pub fn SLSGetActiveSpace(cid: Cid) -> u64;
     pub fn SLSCopyManagedDisplaySpaces(cid: Cid) -> CFArrayRef;
-    pub fn SLSCopyManagedDisplayForSpace(cid: Cid, sid: u64) -> CFStringRef;
-    pub fn SLSSpaceGetType(cid: Cid, sid: u64) -> i32;
-    pub fn SLSCopySpacesForWindows(cid: Cid, mask: i32, wids: CFArrayRef) -> CFArrayRef;
     pub fn SLSCopyWindowsWithOptionsAndTags(
         cid: Cid,
         owner: u32,
@@ -341,7 +306,6 @@ extern "C" {
     pub fn SLSGetWindowBounds(cid: Cid, wid: u32, frame: *mut CGRect) -> i32;
     pub fn SLSGetWindowOwner(cid: Cid, wid: u32, owner_cid: *mut Cid) -> i32;
     pub fn SLSConnectionGetPID(cid: Cid, pid: *mut i32) -> i32;
-    pub fn SLSGetDisplayMenubarHeight(did: CGDirectDisplayID, height: *mut u32) -> i32;
     pub fn _SLPSSetFrontProcessWithOptions(
         psn: *const ProcessSerialNumber,
         wid: u32,
@@ -351,21 +315,7 @@ extern "C" {
     pub fn SLPSPostEventRecordTo(psn: *const ProcessSerialNumber, bytes: *const u8) -> i32;
 }
 
-#[link(name = "AppKit", kind = "framework")]
-extern "C" {}
-
-#[link(name = "objc")]
 extern "C" {
-    pub fn objc_getClass(name: *const u8) -> *mut c_void;
-    pub fn sel_registerName(name: *const u8) -> *mut c_void;
-    pub fn objc_msgSend();
-}
-
-// CFPreferences, CFUUID and libc bits used in a few places
-extern "C" {
-    pub fn CFPreferencesAppSynchronize(app: CFStringRef) -> u8;
-    pub fn CFPreferencesCopyAppValue(key: CFStringRef, app: CFStringRef) -> CFTypeRef;
-    pub fn CFUUIDCreateString(alloc: CFAllocatorRef, uuid: CFTypeRef) -> CFStringRef;
     pub fn kill(pid: i32, sig: i32) -> i32;
     pub fn getuid() -> u32;
 }

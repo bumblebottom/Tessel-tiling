@@ -250,11 +250,10 @@ struct Binding {
     action: String,
 }
 
-fn bindings() -> Vec<Binding> {
-    let Some(Ok(text)) = crate::request("keys") else {
-        return vec![];
-    };
+fn parse_bindings(text: &str) -> Vec<Binding> {
+    // First line is always a header ("N key presses seen", "no bindings loaded", or tap-off note).
     text.lines()
+        .skip(1)
         .filter_map(|l| {
             let mut w = l.split_whitespace();
             let hits = w.next()?.parse().ok()?;
@@ -266,6 +265,13 @@ fn bindings() -> Vec<Binding> {
             Some(Binding { hits, combo, action: rest.join(" ") })
         })
         .collect()
+}
+
+fn bindings() -> Vec<Binding> {
+    let Some(Ok(text)) = crate::request("keys") else {
+        return vec![];
+    };
+    parse_bindings(&text)
 }
 
 fn hits(prefixes: &[&str]) -> usize {
@@ -308,6 +314,15 @@ fn grabs() -> usize {
     }
 }
 
+fn truncate_action(action: &str, max: usize) -> String {
+    if action.chars().count() > max {
+        let prefix: String = action.chars().take(max.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    } else {
+        action.to_string()
+    }
+}
+
 /// The shortcuts for a step, grouped by action: "focus west   Alt+H  Alt+←".
 fn shortcut_lines(ui: &Ui, prefixes: &[&str]) -> Vec<String> {
     let mut by_action: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -316,12 +331,17 @@ fn shortcut_lines(ui: &Ui, prefixes: &[&str]) -> Vec<String> {
             by_action.entry(b.action).or_default().push(pretty(&b.combo));
         }
     }
-    let width = by_action.keys().map(|a| a.len()).max().unwrap_or(0).min(40);
+    let width = by_action
+        .keys()
+        .map(|a| a.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(40);
     by_action
         .into_iter()
         .take(12)
         .map(|(action, combos)| {
-            let action = if action.len() > 40 { format!("{}…", &action[..39]) } else { action };
+            let action = truncate_action(&action, 40);
             format!("    {:width$}  {}", action, ui.bold(&combos.join("  ")))
         })
         .collect()
@@ -474,5 +494,28 @@ mod tests {
         assert_eq!(pretty("cmd-left"), "Cmd+←");
         assert_eq!(pretty("f13"), "F13");
         assert_eq!(pretty("cmd--"), "Cmd+-");
+    }
+
+    #[test]
+    fn parse_bindings_skips_header() {
+        assert!(parse_bindings("0 key presses seen\n").is_empty());
+        assert!(parse_bindings("no bindings loaded\n").is_empty());
+        let bs = parse_bindings(
+            "42 key presses seen\n    3  alt-h  focus west\n    0  ctrl-t app ^Firefox$  key cmd-t\n",
+        );
+        assert_eq!(bs.len(), 2);
+        assert_eq!(bs[0].hits, 3);
+        assert_eq!(bs[0].combo, "alt-h");
+        assert_eq!(bs[0].action, "focus west");
+        assert_eq!(bs[1].action, "key cmd-t");
+    }
+
+    #[test]
+    fn truncate_utf8_safe() {
+        let s = format!("{}——tail", "a".repeat(38));
+        assert!(s.len() > 40);
+        let t = truncate_action(&s, 40);
+        assert_eq!(t.chars().count(), 40);
+        assert!(t.ends_with('…'));
     }
 }

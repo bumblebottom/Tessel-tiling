@@ -11,8 +11,8 @@ use crate::cf::Cf;
 use crate::ffi::*;
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::Ordering;
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 fn cgrect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect {
@@ -50,25 +50,20 @@ struct Drag {
     start: CGRect,
 }
 
-#[derive(Default)]
-pub struct Settings {
-    pub modifier: u64, // 0 = off
-    pub focus_follows_mouse: bool,
-}
-
 thread_local! {
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
     static TAP: RefCell<Option<Cf>> = const { RefCell::new(None) };
 }
-pub static SETTINGS: Mutex<Settings> = Mutex::new(Settings {
-    modifier: 0,
-    focus_follows_mouse: false,
-});
+static MODIFIER: AtomicU64 = AtomicU64::new(0);
+static FOCUS_FOLLOWS_MOUSE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_settings(modifier: u64, focus_follows_mouse: bool) {
+    MODIFIER.store(modifier, Ordering::Relaxed);
+    FOCUS_FOLLOWS_MOUSE.store(focus_follows_mouse, Ordering::Relaxed);
+}
 
 /// Hooks into the window manager, supplied by main (keeps this module free of WM state).
 pub struct Hooks {
-    /// Mouse went down somewhere (any button, any modifiers): drop detection.
-    pub on_down: fn(),
     /// Window under the point, if it is a normal window we can move: (AX element, frame).
     pub grab: fn(CGPoint) -> Option<(Cf, CGRect)>,
     /// Mouse moved (focus follows mouse; handled later on the main loop).
@@ -76,15 +71,14 @@ pub struct Hooks {
     /// Drag finished.
     pub on_up: fn(),
 }
-static HOOKS: Mutex<Option<Hooks>> = Mutex::new(None);
+static HOOKS: OnceLock<Hooks> = OnceLock::new();
 
-pub static EVENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-pub static GRABS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static GRABS: AtomicUsize = AtomicUsize::new(0);
 
 /// A modifier drag is in progress. The swallowed mouse-down never reaches the system's
 /// button state, so the reconcile loop must ask us instead.
-pub static DRAGGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static WORKER_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static DRAGGING: AtomicBool = AtomicBool::new(false);
+static WORKER_BUSY: AtomicBool = AtomicBool::new(false);
 
 static PENDING: Mutex<Option<(Cf, CGRect)>> = Mutex::new(None);
 static WAKE: Condvar = Condvar::new();
@@ -127,13 +121,9 @@ extern "C" fn callback(
         });
         return event;
     }
-    EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (modifier, ffm) = {
-        let s = SETTINGS.lock().unwrap();
-        (s.modifier, s.focus_follows_mouse)
-    };
-    let hooks = HOOKS.lock().unwrap();
-    let Some(h) = hooks.as_ref() else {
+    let modifier = MODIFIER.load(Ordering::Relaxed);
+    let ffm = FOCUS_FOLLOWS_MOUSE.load(Ordering::Relaxed);
+    let Some(h) = HOOKS.get() else {
         return event;
     };
     let loc = unsafe { CGEventGetLocation(event) };
@@ -148,14 +138,9 @@ extern "C" fn callback(
             if DRAG.with(|d| d.borrow().is_some()) {
                 return event; // other button during a drag: leave the drag alone
             }
-            let grabbing = modifier != 0 && mods == modifier;
-            // only presses tessel tracks (left button, or a modifier grab) start a drop check
-            if ty == kCGEventLeftMouseDown || grabbing {
-                (h.on_down)();
-            }
-            if grabbing {
+            if modifier != 0 && mods == modifier {
                 if let Some((el, start)) = (h.grab)(loc) {
-                    GRABS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    GRABS.fetch_add(1, Ordering::Relaxed);
                     let kind = if ty == kCGEventLeftMouseDown {
                         Kind::Move
                     } else {
@@ -253,6 +238,7 @@ extern "C" fn callback(
             // (e.g. while the tap was briefly disabled); never leave tiling frozen
             if DRAGGING.load(Ordering::SeqCst) {
                 DRAG.with(|d| d.borrow_mut().take());
+                PENDING.lock().unwrap().take();
                 DRAGGING.store(false, Ordering::SeqCst);
                 (h.on_up)();
             }
@@ -267,7 +253,7 @@ extern "C" fn callback(
 
 /// Install the event tap on the main run loop. Returns false without Accessibility.
 pub fn install(hooks: Hooks) -> bool {
-    *HOOKS.lock().unwrap() = Some(hooks);
+    let _ = HOOKS.set(hooks);
     let mask: u64 = [
         kCGEventLeftMouseDown,
         kCGEventLeftMouseUp,
@@ -291,8 +277,11 @@ pub fn install(hooks: Hooks) -> bool {
         )) else {
             return false;
         };
-        let src = CFMachPortCreateRunLoopSource(std::ptr::null(), tap.0, 0);
-        CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+        let Some(src) = Cf::own(CFMachPortCreateRunLoopSource(std::ptr::null(), tap.0, 0)) else {
+            return false;
+        };
+        CFRunLoopAddSource(CFRunLoopGetMain(), src.0, kCFRunLoopCommonModes);
+        drop(src);
         CGEventTapEnable(tap.0, true);
         TAP.with(|t| *t.borrow_mut() = Some(tap));
     }
