@@ -1,8 +1,8 @@
 # tessel
 
-A tiling window manager for macOS, written in Rust, inspired by Hyprland. Windows are
-arranged in a dwindle layout across virtual workspaces, and everything is driven from
-the keyboard (or the mouse). It works with SIP enabled and needs no scripting addition.
+**Hyprland-style tiling for macOS.** tessel arranges your windows in a dwindle layout
+across instant virtual workspaces, all driven from one config file with built-in
+keybinds. It needs no SIP changes, no scripting addition and no skhd. Written in Rust.
 
 > **Status: early.** Developed and tested on macOS 27 on Apple Silicon with one
 > display. Multiple displays are supported but have seen little testing. See
