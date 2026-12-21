@@ -218,12 +218,20 @@ pub fn setup(dry: bool) -> i32 {
     // 5. TesselBar (menu bar items): no permissions, so simply refreshed every time
     let bar = share.join("TesselBar.app");
     if bar.is_dir() {
-        if Path::new(BAR_APP).exists() {
-            ctx.run(&format!("remove the old {BAR_APP}"), "/bin/rm", &["-rf", BAR_APP]);
-        }
+        let removed = !Path::new(BAR_APP).exists()
+            || ctx.run(&format!("remove the old {BAR_APP}"), "/bin/rm", &["-rf", BAR_APP]);
         let src = bar.to_string_lossy().to_string();
-        if ctx.run(&format!("install {BAR_APP}"), "/usr/bin/ditto", &[&src, BAR_APP]) {
-            ctx.run(&format!("sign {BAR_APP} (ad hoc)"), "/usr/bin/codesign", &["-f", "-s", "-", BAR_APP]);
+        if !removed {
+            eprintln!("tessel: couldn't remove {BAR_APP}");
+        } else if !ctx.run(&format!("install {BAR_APP}"), "/usr/bin/ditto", &[&src, BAR_APP]) {
+            eprintln!("tessel: couldn't write {BAR_APP}");
+        } else if !ctx.run(
+            &format!("sign {BAR_APP} (ad hoc)"),
+            "/usr/bin/codesign",
+            &["-f", "-s", "-", BAR_APP],
+        ) {
+            eprintln!("tessel: couldn't sign {BAR_APP}");
+        } else {
             ctx.start_agent(&share, BAR_LABEL, "TesselBar (workspaces in the menu bar)");
         }
     }
@@ -252,6 +260,12 @@ pub fn uninstall(dry: bool) -> i32 {
         &["bootout", &format!("gui/{uid}/{LABEL}")],
     );
     ctx.run("stop TesselBar", "/bin/launchctl", &["bootout", &format!("gui/{uid}/{BAR_LABEL}")]);
+    // Also stop a standalone instance started via `open -a TesselBar` outside launchd.
+    if !dry {
+        let _ = Command::new("/usr/bin/pkill")
+            .args(["-f", "^/Applications/TesselBar\\.app/Contents/MacOS/TesselBar([[:space:]]|$)"])
+            .status();
+    }
     for label in [LABEL, BAR_LABEL] {
         let plist = ctx.agent_plist(label);
         if plist.exists() {

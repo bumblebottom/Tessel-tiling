@@ -17,38 +17,80 @@ import AppKit
 let defaults = UserDefaults.standard
 
 func hexColor(_ key: String) -> NSColor? {
-    guard var s = defaults.string(forKey: key)?.trimmingCharacters(in: .whitespaces) else { return nil }
+    guard var s = defaults.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
     if s.hasPrefix("#") { s.removeFirst() }
-    if s.hasPrefix("0x") { s.removeFirst(2) }
+    if s.hasPrefix("0x") || s.hasPrefix("0X") { s.removeFirst(2) }
     guard s.count == 6, let v = UInt32(s, radix: 16) else { return nil }
     return NSColor(srgbRed: CGFloat((v >> 16) & 0xff) / 255, green: CGFloat((v >> 8) & 0xff) / 255,
                    blue: CGFloat(v & 0xff) / 255, alpha: 1)
 }
 
 /// tessel's command-line tool: the user's link first (Homebrew's `tessel setup` makes it),
-/// then Homebrew's own paths.
-let tessel: String? = [NSHomeDirectory() + "/.local/bin/tessel", "/opt/homebrew/bin/tessel",
-                       "/usr/local/bin/tessel"].first { FileManager.default.isExecutableFile(atPath: $0) }
+/// then Homebrew's own paths. Resolved dynamically so installing/moving tessel is picked up.
+func tesselPath() -> String? {
+    [NSHomeDirectory() + "/.local/bin/tessel", "/opt/homebrew/bin/tessel", "/usr/local/bin/tessel"]
+        .first { FileManager.default.isExecutableFile(atPath: $0) }
+}
 
-/// Run tessel with arguments; its output if it succeeded.
-func runTessel(_ args: [String]) -> String? {
-    guard let exe = tessel else { return nil }
+/// Run tessel with arguments and a hard timeout; returns stdout if it exited cleanly with status 0.
+func runTessel(_ args: [String], timeout: TimeInterval = 3.5) -> String? {
+    guard let exe = tesselPath() else { return nil }
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
     p.arguments = args
+    p.standardInput = FileHandle.nullDevice
     let out = Pipe()
     p.standardOutput = out
     p.standardError = FileHandle.nullDevice
-    do { try p.run() } catch { return nil }
-    let d = out.fileHandleForReading.readDataToEndOfFile()
+    do {
+        try p.run()
+    } catch {
+        try? out.fileHandleForReading.close()
+        try? out.fileHandleForWriting.close()
+        return nil
+    }
+    // Kill a hung child so a stalled daemon cannot wedge refreshes forever. Guarded by `lock`
+    // before `waitUntilExit()` so we never signal a reaped/recycled PID.
+    let lock = NSLock()
+    var done = false
+    var timedOut = false
+    let pid = p.processIdentifier
+    let killer = DispatchWorkItem {
+        lock.lock()
+        let shouldKill = !done
+        if shouldKill {
+            timedOut = true
+            if pid > 0 { kill(pid, SIGTERM) }
+        }
+        lock.unlock()
+        guard shouldKill, pid > 0 else { return }
+        usleep(200_000)
+        lock.lock()
+        if !done { kill(pid, SIGKILL) }
+        lock.unlock()
+    }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: killer)
+    let data = (try? out.fileHandleForReading.readToEnd()) ?? Data()
+    try? out.fileHandleForReading.close()
+    lock.lock()
+    done = true
+    let wasTimedOut = timedOut
+    lock.unlock()
+    killer.cancel()
     p.waitUntilExit()
-    return p.terminationStatus == 0 ? String(data: d, encoding: .utf8) : nil
+    guard !wasTimedOut, p.terminationReason == .exit, p.terminationStatus == 0 else { return nil }
+    return String(data: data, encoding: .utf8)
 }
 
 struct State: Equatable {
     var current = 0
     var all: [Int] = []
     var layout = "" // dwindle | stack | float of the current workspace
+}
+
+struct Drawn: Equatable {
+    var state: State?
+    var installed: Bool
 }
 
 /// `tessel workspaces`: `workspace <n> <active> <shown> <layout>` lines (plus window lines).
@@ -64,25 +106,39 @@ func query() -> State? {
             if f.count >= 5 { st.layout = String(f[4]) }
         }
     }
-    return st.all.isEmpty ? nil : st
+    return (st.all.isEmpty || st.current == 0) ? nil : st
 }
 
-final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     var spaces: NSStatusItem!
     var layout: NSStatusItem?
     let spacesMenu = NSMenu()
     let layoutLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    let worker = DispatchQueue(label: "io.github.bumblebottom.tessel.bar.worker", qos: .utility)
     var state: State?
-    var drawn: State?? = .none
+    var drawn: Drawn?
+    var refreshInFlight = false
+    var refreshPending = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // Replace any older instance (e.g. opened via `open -a TesselBar` before an upgrade)
+        // with a clean exit (0) so launchd does not respawn it.
+        if let bid = Bundle.main.bundleIdentifier {
+            let me = ProcessInfo.processInfo.processIdentifier
+            for other in NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                where other.processIdentifier != me {
+                other.terminate()
+            }
+        }
         // created right to left: the layout icon sits left of the numbers
         spaces = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         spacesMenu.delegate = self
         spaces.menu = spacesMenu
-        if defaults.object(forKey: "show-layout") as? Bool ?? true {
+        let showLayout = defaults.object(forKey: "show-layout") == nil ? true : defaults.bool(forKey: "show-layout")
+        if showLayout {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             let menu = NSMenu()
+            menu.delegate = self
             layoutLine.isEnabled = false
             menu.addItem(layoutLine)
             menu.addItem(.separator())
@@ -94,19 +150,60 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             layout = item
         }
         DistributedNotificationCenter.default().addObserver(
-            self, selector: #selector(refresh), name: NSNotification.Name("io.github.bumblebottom.tessel.changed"),
+            self, selector: #selector(handleNotification(_:)),
+            name: NSNotification.Name("io.github.bumblebottom.tessel.changed"),
             object: nil, suspensionBehavior: .deliverImmediately)
         NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(refresh), name: NSWorkspace.didWakeNotification, object: nil)
+            self, selector: #selector(handleNotification(_:)),
+            name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleAppearanceChange(_:)),
+            name: NSColor.systemColorsDidChangeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(handleAppearanceChange(_:)),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         // in case a notification is missed (tessel restarting)
-        Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in self?.refresh() }
+        let timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in self?.refresh() }
+        timer.tolerance = 0.5
         refresh()
     }
 
-    @objc func refresh() {
-        state = query()
-        if drawn == .some(state) { return }
-        drawn = .some(state)
+    @objc func handleNotification(_ n: Notification) {
+        refresh()
+    }
+
+    @objc func handleAppearanceChange(_ n: Notification) {
+        drawSpaces()
+    }
+
+    func refresh() {
+        if refreshInFlight {
+            refreshPending = true
+            return
+        }
+        refreshInFlight = true
+        worker.async { [weak self] in
+            let result: (State?, Bool) = autoreleasepool {
+                let installed = tesselPath() != nil
+                return (installed ? query() : nil, installed)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.refreshInFlight = false
+                self.apply(state: result.0, installed: result.1)
+                if self.refreshPending {
+                    self.refreshPending = false
+                    self.refresh()
+                }
+            }
+        }
+    }
+
+    func apply(state newState: State?, installed: Bool) {
+        state = newState
+        let next = Drawn(state: newState, installed: installed)
+        if drawn == next { return }
+        drawn = next
         drawSpaces()
         drawLayout()
     }
@@ -120,34 +217,43 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let other = hexColor("other-color") ?? .secondaryLabelColor
 
         // (text, is current, gap before)
-        var segs: [(NSAttributedString, Bool, CGFloat)] = []
+        var segs: [(String, Bool, CGFloat)] = []
         if let st = state {
             for (k, n) in st.all.enumerated() {
-                let c = n == st.current
-                segs.append((NSAttributedString(string: "\(n)", attributes: [.font: c ? bold : font,
-                             .foregroundColor: c ? cur : other]), c, k == 0 ? 0 : size * 0.55))
+                segs.append(("\(n)", n == st.current, k == 0 ? 0 : size * 0.55))
             }
         } else {
-            segs.append((NSAttributedString(string: "◇ ?", attributes: [.font: font, .foregroundColor: other]), false, 0))
+            segs.append(("◇ ?", false, 0))
         }
-        let sizes = segs.map { $0.0.size() }
+        let sizes = segs.map { (text, c, _) in
+            NSAttributedString(string: text, attributes: [.font: c ? bold : font]).size()
+        }
         let pad: CGFloat = 2, dot: CGFloat = 3.5, baseline: CGFloat = 7
         let width = zip(segs, sizes).reduce(pad * 2) { $0 + $1.0.2 + $1.1.width }
+        let fontKey = NSAttributedString.Key(kCTFontAttributeName as String)
+        let fgKey = NSAttributedString.Key(kCTForegroundColorAttributeName as String)
         let img = NSImage(size: NSSize(width: ceil(width), height: 22), flipped: false) { _ in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
             ctx.textMatrix = .identity
+            // Resolve dynamic NSColors inside the drawing handler so they follow the menu bar's
+            // current appearance (light/dark mode, wallpaper, and per-display menu bars).
+            let curCG = cur.cgColor
+            let otherCG = other.cgColor
             var x = pad
-            for (k, (str, c, before)) in segs.enumerated() {
+            for (k, (text, c, before)) in segs.enumerated() {
                 x += before
+                let str = NSAttributedString(
+                    string: text,
+                    attributes: [fontKey: c ? bold : font, fgKey: c ? curCG : otherCG])
                 // Core Text draws at an exact baseline, so the bold and regular digits line up
                 ctx.textPosition = CGPoint(x: x, y: baseline)
                 CTLineDraw(CTLineCreateWithAttributedString(str), ctx)
                 if c {
-                    cur.setFill()
+                    ctx.setFillColor(curCG)
                     // a "1" reads off-centre (the eye follows its stem): nudge the dot right
-                    let nudge: CGFloat = str.string == "1" ? 1 : 0
-                    NSBezierPath(ovalIn: NSRect(x: x + sizes[k].width / 2 - dot / 2 + nudge, y: 0.5,
-                                                width: dot, height: dot)).fill()
+                    let nudge: CGFloat = text == "1" ? 1 : 0
+                    ctx.fillEllipse(in: CGRect(x: x + sizes[k].width / 2 - dot / 2 + nudge, y: 0.5,
+                                               width: dot, height: dot))
                 }
                 x += sizes[k].width
             }
@@ -157,32 +263,50 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         button.attributedTitle = NSAttributedString(string: "")
         button.image = img
         button.imagePosition = .imageOnly
-        button.toolTip = state.map { "Workspace \($0.current)" } ?? "tessel is not running"
+        let offline = drawn?.installed == false ? "tessel is not installed" : "tessel is not running"
+        button.toolTip = state.map { "Workspace \($0.current)" } ?? offline
     }
 
     func drawLayout() {
         guard let item = layout else { return }
         let symbol: String, text: String
-        switch state?.layout {
-        case "dwindle": (symbol, text) = ("rectangle.split.2x2", "Tiling")
-        case "stack": (symbol, text) = ("rectangle.stack", "Stacked")
-        case "float": (symbol, text) = ("macwindow", "Floating")
-        default: (symbol, text) = ("exclamationmark.triangle", "tessel is not running")
+        if let st = state {
+            switch st.layout {
+            case "dwindle": (symbol, text) = ("rectangle.split.2x2", "Tiling")
+            case "stack": (symbol, text) = ("rectangle.stack", "Stacked")
+            case "float": (symbol, text) = ("macwindow", "Floating")
+            default: (symbol, text) = ("questionmark.square", st.layout.isEmpty ? "Unknown layout" : st.layout)
+            }
+            layoutLine.title = "\(text) (workspace \(st.current))"
+        } else {
+            symbol = "exclamationmark.triangle"
+            text = drawn?.installed == false ? "tessel is not installed" : "tessel is not running"
+            layoutLine.title = text
         }
         let img = NSImage(systemSymbolName: symbol, accessibilityDescription: text)
         img?.isTemplate = true
         item.button?.image = img
         item.button?.toolTip = text
-        layoutLine.title = state == nil ? text : "\(text) (workspace \(state!.current))"
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(toggleTiling), #selector(toggleStack), #selector(go(_:)):
+            return state != nil
+        default:
+            return true
+        }
     }
 
     // the workspaces menu, rebuilt each time it opens
     func menuNeedsUpdate(_ menu: NSMenu) {
         refresh()
+        guard menu === spacesMenu else { return }
         menu.removeAllItems()
         if let st = state {
             for n in st.all {
-                let mi = NSMenuItem(title: "Workspace \(n)", action: #selector(go(_:)), keyEquivalent: n <= 9 ? "\(n)" : "")
+                let mi = NSMenuItem(title: "Workspace \(n)", action: #selector(go(_:)),
+                                    keyEquivalent: (1...9).contains(n) ? "\(n)" : "")
                 mi.keyEquivalentModifierMask = []
                 mi.target = self
                 mi.tag = n
@@ -190,7 +314,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 menu.addItem(mi)
             }
         } else {
-            let mi = NSMenuItem(title: tessel == nil ? "tessel is not installed" : "tessel is not running",
+            let mi = NSMenuItem(title: tesselPath() == nil ? "tessel is not installed" : "tessel is not running",
                                 action: nil, keyEquivalent: "")
             mi.isEnabled = false
             menu.addItem(mi)
@@ -199,19 +323,25 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: "Quit TesselBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
     }
 
+    func runAction(_ args: [String]) {
+        worker.async { [weak self] in
+            autoreleasepool { _ = runTessel(args) }
+            DispatchQueue.main.async { [weak self] in
+                self?.refresh()
+            }
+        }
+    }
+
     @objc func go(_ sender: NSMenuItem) {
-        _ = runTessel(["workspace", "\(sender.tag)"])
-        refresh()
+        runAction(["workspace", "\(sender.tag)"])
     }
 
     @objc func toggleTiling() {
-        _ = runTessel(["layout", "toggle-float"])
-        refresh()
+        runAction(["layout", "toggle-float"])
     }
 
     @objc func toggleStack() {
-        _ = runTessel(["layout", "toggle-stack"])
-        refresh()
+        runAction(["layout", "toggle-stack"])
     }
 }
 

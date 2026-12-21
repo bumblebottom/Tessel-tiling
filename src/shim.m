@@ -119,14 +119,16 @@ void tessel_app_run(void) {
     [NSApp run];
 }
 
-// Displays in window-server coordinates (top-left origin of the primary display).
-// frames/visible get 4 doubles per display (x, y, w, h). Returns the count.
 // Tell menu bar indicators that the workspaces changed (they listen for this name).
 void tessel_notify_changed(void) {
-    [[NSDistributedNotificationCenter defaultCenter]
-        postNotificationName:@"io.github.bumblebottom.tessel.changed" object:nil userInfo:nil deliverImmediately:YES];
+    @autoreleasepool {
+        [[NSDistributedNotificationCenter defaultCenter]
+            postNotificationName:@"io.github.bumblebottom.tessel.changed" object:nil userInfo:nil deliverImmediately:YES];
+    }
 }
 
+// Displays in window-server coordinates (top-left origin of the primary display).
+// frames/visible get 4 doubles per display (x, y, w, h). Returns the count.
 int tessel_screens(uint32_t *ids, double *frames, double *visible, int max) {
     @autoreleasepool {
         NSArray<NSScreen *> *screens = [NSScreen screens];

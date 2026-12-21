@@ -2112,7 +2112,7 @@ impl Model {
         out
     }
 
-    /// Tab-separated, for menu bar plugins: `workspace <n> <1 if active> <1 if shown>`
+    /// Tab-separated, for menu bar plugins: `workspace <n> <1 if active> <1 if shown> <layout>`
     /// followed by `window <id> <app> <title>` lines.
     pub fn listing(&self) -> String {
         let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");

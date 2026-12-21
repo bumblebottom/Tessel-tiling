@@ -726,9 +726,15 @@ fn daemon() {
 /// One request to the daemon: Ok(reply) or Err(message). None: the daemon isn't running.
 pub fn request(line: &str) -> Option<Result<String, String>> {
     let mut s = UnixStream::connect(socket_path()).ok()?;
+    // the daemon answers within 3 s (or says it timed out): never hang on a stuck one
+    let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let _ = writeln!(s, "{line}");
     let mut out = String::new();
     let _ = std::io::Read::read_to_string(&mut s, &mut out);
+    if out.is_empty() {
+        return Some(Err("tessel didn't answer (see /tmp/tessel.log)".into()));
+    }
     let (status, body) = out.split_once('\n').unwrap_or((out.as_str(), ""));
     Some(if status == "ok" { Ok(body.to_string()) } else { Err(body.to_string()) })
 }

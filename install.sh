@@ -78,7 +78,7 @@ if [ "$BAR" = 1 ]; then
   cp bar/Info.plist "$BARAPP/Contents/Info.plist"
   swiftc -O bar/main.swift -o "$BARAPP/Contents/MacOS/TesselBar.new"
   mv "$BARAPP/Contents/MacOS/TesselBar.new" "$BARAPP/Contents/MacOS/TesselBar"
-  codesign -f -s - "$BARAPP" 2>/dev/null
+  codesign -f -s - "$BARAPP"
   restart_agent "$LABEL.bar"
 fi
 echo "installed. Logs: /tmp/tessel.log"
