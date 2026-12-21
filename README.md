@@ -30,6 +30,23 @@ comparison and a config translation table.
 
 ## Install
 
+### With Homebrew
+
+```sh
+brew install bumblebottom/tap/tessel
+tessel setup
+```
+
+`tessel setup` puts the launcher app in `/Applications/Tessel.app`, writes
+`~/.config/tessel/tesselrc` if you don't have one, and starts tessel at login
+(`tessel setup --dry-run` shows what it would do). Homebrew also installs
+[JankyBorders](https://github.com/FelixKratz/JankyBorders) for window borders: turn it
+on with `brew services start borders`. After `brew upgrade tessel`, run `tessel setup`
+again to restart the new version; your Accessibility permission carries over.
+`tessel uninstall` undoes the setup (your config is kept).
+
+### From source
+
 You need Xcode's command-line tools (`xcode-select --install`) and Rust
 ([rustup.rs](https://rustup.rs)).
 
@@ -43,7 +60,7 @@ This builds tessel into `~/.local/bin/tessel`, installs a small launcher app at
 `/Applications/Tessel.app`, writes `~/.config/tessel/tesselrc` from
 `config/tesselrc.example` if you don't have one, and starts tessel as a login agent.
 
-Then allow **Tessel** in System Settings › Privacy & Security › **Accessibility** (and
+Either way, allow **Tessel** in System Settings › Privacy & Security › **Accessibility** (and
 **Input Monitoring** if macOS asks; if you grant Input Monitoring after tessel has
 already started, run `tessel reload` to activate shortcuts). tessel starts by itself a
 few seconds later. Put `~/.local/bin` on your `PATH` to use the `tessel` command.
