@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build tessel, install it, and (re)start it as a login agent.
 #   ./install.sh                 build the daemon into ~/.local/bin/tessel and restart it
+#                                (and TesselBar, the menu bar items; --no-bar skips it)
 #   ./install.sh --app           also rebuild and re-sign /Applications/Tessel.app
 #   ./install.sh --no-restart    install without restarting
 #
@@ -13,10 +14,12 @@ cd "$(dirname "$0")"
 LABEL=io.github.bumblebottom.tessel
 REBUILD_APP=0
 RESTART=1
+BAR=1
 for arg in "$@"; do
   case "$arg" in
     --app) REBUILD_APP=1 ;;
     --no-restart) RESTART=0 ;;
+    --no-bar) BAR=0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -50,25 +53,33 @@ if [ ! -f ~/.config/tessel/tesselrc ]; then
   echo "wrote ~/.config/tessel/tesselrc (from config/tesselrc.example)"
 fi
 
-PLIST=~/Library/LaunchAgents/$LABEL.plist
-mkdir -p ~/Library/LaunchAgents
-cp $LABEL.plist "$PLIST"
-if [ "$RESTART" = 1 ]; then
+# (re)start a login agent: restart_agent <label>
+restart_agent() {
+  plist=~/Library/LaunchAgents/$1.plist
+  mkdir -p ~/Library/LaunchAgents
+  cp "$1.plist" "$plist"
+  [ "$RESTART" = 1 ] || return 0
   U=$(id -u)
-  launchctl enable gui/$U/$LABEL 2>/dev/null || true
-  launchctl bootout gui/$U/$LABEL 2>/dev/null || true
+  launchctl enable "gui/$U/$1" 2>/dev/null || true
+  launchctl bootout "gui/$U/$1" 2>/dev/null || true
   # bootout returns before the job is fully gone: retry the bootstrap briefly
-  started=0
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if launchctl bootstrap gui/$U "$PLIST" 2>/dev/null; then
-      started=1
-      break
-    fi
+    launchctl bootstrap "gui/$U" "$plist" 2>/dev/null && return 0
     sleep 0.5
   done
-  if [ "$started" = 0 ]; then
-    echo "warning: could not start launch agent $LABEL (try: launchctl bootstrap gui/$U $PLIST)" >&2
-  fi
+  echo "warning: could not start launch agent $1 (try: launchctl bootstrap gui/$U $plist)" >&2
+}
+restart_agent "$LABEL"
+
+# TesselBar: workspace numbers and the layout icon in the menu bar
+if [ "$BAR" = 1 ]; then
+  BARAPP=/Applications/TesselBar.app
+  mkdir -p "$BARAPP/Contents/MacOS"
+  cp bar/Info.plist "$BARAPP/Contents/Info.plist"
+  swiftc -O bar/main.swift -o "$BARAPP/Contents/MacOS/TesselBar.new"
+  mv "$BARAPP/Contents/MacOS/TesselBar.new" "$BARAPP/Contents/MacOS/TesselBar"
+  codesign -f -s - "$BARAPP" 2>/dev/null
+  restart_agent "$LABEL.bar"
 fi
 echo "installed. Logs: /tmp/tessel.log"
 echo "New to tessel? Once it's allowed in Accessibility, run: tessel tour"

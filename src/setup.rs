@@ -14,6 +14,8 @@ use std::process::Command;
 
 const LABEL: &str = "io.github.bumblebottom.tessel";
 const APP: &str = "/Applications/Tessel.app";
+const BAR_LABEL: &str = "io.github.bumblebottom.tessel.bar";
+const BAR_APP: &str = "/Applications/TesselBar.app";
 
 struct Ctx {
     dry: bool,
@@ -35,8 +37,46 @@ impl Ctx {
                 .is_ok_and(|s| s.success())
     }
 
-    fn agent_plist(&self) -> PathBuf {
-        self.home.join(format!("Library/LaunchAgents/{LABEL}.plist"))
+    fn agent_plist(&self, label: &str) -> PathBuf {
+        self.home.join(format!("Library/LaunchAgents/{label}.plist"))
+    }
+
+    /// Install a login agent from share and (re)start it.
+    fn start_agent(&self, share: &Path, label: &str, what: &str) -> bool {
+        let plist = self.agent_plist(label);
+        self.step(&format!("install the login agent {}", plist.display()));
+        self.step(&format!("(re)start {what}"));
+        if self.dry {
+            return true;
+        }
+        let _ = std::fs::create_dir_all(plist.parent().unwrap());
+        if let Err(e) = std::fs::copy(share.join(format!("{label}.plist")), &plist) {
+            eprintln!("tessel: couldn't write {}: {e}", plist.display());
+            return false;
+        }
+        let uid = self.uid();
+        let (target, domain) = (format!("gui/{uid}/{label}"), format!("gui/{uid}"));
+        let p = plist.to_string_lossy().to_string();
+        let quiet = |args: &[&str]| {
+            Command::new("/bin/launchctl")
+                .args(args)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        quiet(&["enable", &target]);
+        quiet(&["bootout", &target]);
+        // bootout returns before the job is fully gone: retry briefly
+        let started = (0..10).any(|_| {
+            quiet(&["bootstrap", &domain, &p]) || {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                false
+            }
+        });
+        if !started {
+            eprintln!("tessel: couldn't start {label} (try: launchctl bootstrap {domain} {p})");
+        }
+        started
     }
 
     fn uid(&self) -> String {
@@ -171,39 +211,20 @@ pub fn setup(dry: bool) -> i32 {
     }
 
     // 4. start at login, and now (restarting a running tessel picks up an upgrade)
-    let plist = ctx.agent_plist();
-    ctx.step(&format!("install the login agent {}", plist.display()));
-    if !dry {
-        let _ = std::fs::create_dir_all(plist.parent().unwrap());
-        if let Err(e) = std::fs::copy(share.join(format!("{LABEL}.plist")), &plist) {
-            eprintln!("tessel: couldn't write {}: {e}", plist.display());
-            return 1;
-        }
+    if !ctx.start_agent(&share, LABEL, "tessel") {
+        return 1;
     }
-    let uid = ctx.uid();
-    let target = format!("gui/{uid}/{LABEL}");
-    let domain = format!("gui/{uid}");
-    let p = plist.to_string_lossy().to_string();
-    ctx.step(&format!("(re)start tessel ({target})"));
-    if !dry {
-        let quiet = |args: &[&str]| {
-            Command::new("/bin/launchctl")
-                .args(args)
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        };
-        quiet(&["enable", &target]);
-        quiet(&["bootout", &target]);
-        // bootout returns before the job is fully gone: retry briefly
-        let started = (0..10).any(|_| {
-            quiet(&["bootstrap", &domain, &p]) || {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                false
-            }
-        });
-        if !started {
-            eprintln!("tessel: couldn't start the login agent (try: launchctl bootstrap {domain} {p})");
+
+    // 5. TesselBar (menu bar items): no permissions, so simply refreshed every time
+    let bar = share.join("TesselBar.app");
+    if bar.is_dir() {
+        if Path::new(BAR_APP).exists() {
+            ctx.run(&format!("remove the old {BAR_APP}"), "/bin/rm", &["-rf", BAR_APP]);
+        }
+        let src = bar.to_string_lossy().to_string();
+        if ctx.run(&format!("install {BAR_APP}"), "/usr/bin/ditto", &[&src, BAR_APP]) {
+            ctx.run(&format!("sign {BAR_APP} (ad hoc)"), "/usr/bin/codesign", &["-f", "-s", "-", BAR_APP]);
+            ctx.start_agent(&share, BAR_LABEL, "TesselBar (workspaces in the menu bar)");
         }
     }
 
@@ -230,15 +251,20 @@ pub fn uninstall(dry: bool) -> i32 {
         "/bin/launchctl",
         &["bootout", &format!("gui/{uid}/{LABEL}")],
     );
-    let plist = ctx.agent_plist();
-    if plist.exists() {
-        ctx.step(&format!("remove {}", plist.display()));
-        if !dry {
-            let _ = std::fs::remove_file(&plist);
+    ctx.run("stop TesselBar", "/bin/launchctl", &["bootout", &format!("gui/{uid}/{BAR_LABEL}")]);
+    for label in [LABEL, BAR_LABEL] {
+        let plist = ctx.agent_plist(label);
+        if plist.exists() {
+            ctx.step(&format!("remove {}", plist.display()));
+            if !dry {
+                let _ = std::fs::remove_file(&plist);
+            }
         }
     }
-    if Path::new(APP).exists() {
-        ctx.run(&format!("remove {APP}"), "/bin/rm", &["-rf", APP]);
+    for app in [APP, BAR_APP] {
+        if Path::new(app).exists() {
+            ctx.run(&format!("remove {app}"), "/bin/rm", &["-rf", app]);
+        }
     }
     for name in ["tessel", "lockscreen"] {
         let at = ctx.home.join(".local/bin").join(name);

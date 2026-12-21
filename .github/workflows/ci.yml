@@ -12,6 +12,11 @@ jobs:
         with:
           components: clippy
       - run: cargo build --release
+      - name: build the launcher, lockscreen and TesselBar
+        run: |
+          clang -O2 -Wall -Werror -framework ApplicationServices -o /tmp/launcher launcher/launcher.c
+          clang -O2 -Wall -Werror -o /tmp/lockscreen tools/lockscreen.c
+          swiftc -O bar/main.swift -o /tmp/TesselBar
       - run: cargo clippy --release --all-targets -- -D warnings
       - run: cargo test --release
       - run: cargo test --release fuzz

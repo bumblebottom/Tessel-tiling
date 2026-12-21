@@ -22,6 +22,8 @@ comparison and a config translation table.
   shell commands, resend a different key, or apply only in one app.
 - **Mouse**: modifier+drag moves a window, modifier+right-drag resizes it, dropping a
   tile on another swaps them. Optional focus follows mouse.
+- **Menu bar**: TesselBar shows the workspaces and the current layout, and switches
+  workspaces from a menu.
 - **Fast and light.** Event-driven, with all Accessibility calls on per-app worker
   threads, so a hung app never stalls the rest. On an M3: about 100 ms to tile a new
   window, under 1 ms to act on a key press, about 0.3% CPU and 33 MB of memory when idle.
@@ -186,11 +188,26 @@ bind ctrl-t app (?i)^firefox$ key cmd-t   # only in Firefox: send Cmd+T instead
 - `tools/lockscreen.c` (installed as `~/.local/bin/lockscreen`) locks the screen, for
   a binding such as `bind shift+cmd-l exec lockscreen`.
 
-### Menu bar integration
+### Menu bar
 
-tessel posts the distributed notification `io.github.bumblebottom.tessel.changed`
+**TesselBar** (installed by `tessel setup` and `./install.sh`, started at login) puts
+two items in the menu bar: the workspace numbers, with the current one bold and
+underlined by a dot (click to switch), and an icon for the current workspace's layout
+(tiling, stacked or floating; click to toggle). They update the moment anything changes.
+Colours follow the system accent colour; to choose your own:
+
+```sh
+defaults write io.github.bumblebottom.tessel.bar current-color 7aa2f7   # hex RGB
+defaults write io.github.bumblebottom.tessel.bar other-color 565f89
+defaults write io.github.bumblebottom.tessel.bar show-layout -bool false  # numbers only
+```
+
+then quit TesselBar from its menu and run `open -a TesselBar`. Quitting it keeps it
+closed until your next login. `./install.sh --no-bar` skips it.
+
+To build your own: tessel posts the distributed notification `io.github.bumblebottom.tessel.changed`
 whenever workspaces, their windows or layouts change, and `tessel workspaces` prints a
-tab-separated listing. `contrib/swiftbar-space.sh` is a ready-made
+tab-separated listing (see `bar/main.swift`). `contrib/swiftbar-space.sh` is a ready-made
 [SwiftBar](https://github.com/swiftbar/SwiftBar) plugin (refresh it on switch via
 `on_workspace_change open -g "swiftbar://refreshplugin?name=swiftbar-space"` or a
 SwiftBar schedule suffix).
