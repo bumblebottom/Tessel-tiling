@@ -122,7 +122,9 @@ tessel rescue                      # no daemon needed: bring parked windows back
 
 ## Configuration
 
-`~/.config/tessel/tesselrc`; apply edits with `tessel reload`. See
+Everything is in `~/.config/tessel/tesselrc`. Run `tessel edit` to open it in your
+editor (`$VISUAL`/`$EDITOR`, or TextEdit). tessel reloads it whenever the file is saved;
+any problems show as a notification, and `tessel reload` lists them. See
 `config/tesselrc.example` for every setting. In short:
 
 ```

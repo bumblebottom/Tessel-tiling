@@ -1,4 +1,5 @@
-# tessel config: ~/.config/tessel/tesselrc. Apply edits with `tessel reload`.
+# tessel config: ~/.config/tessel/tesselrc. Open it with `tessel edit`; tessel applies
+# changes each time it is saved (`tessel reload` shows any problems).
 # Lines are `setting value`; `#` starts a comment.
 
 # ---- layout ----

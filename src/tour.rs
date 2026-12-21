@@ -154,7 +154,8 @@ config focuses the window under the pointer without raising it.",
     Step {
         title: "Your config",
         text: "\
-Everything lives in ~/.config/tessel/tesselrc. After editing it, run `tessel reload`.
+Everything lives in ~/.config/tessel/tesselrc: `tessel edit` opens it, and tessel
+applies your changes each time you save.
   bind opt-h focus west                   a shortcut for a tessel command
   bind opt-return exec open -na Terminal  a shortcut for a shell command
   bind ctrl-t app ^Firefox$ key cmd-t     only in one app: send another key

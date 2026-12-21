@@ -47,6 +47,31 @@ struct Daemon {
     ffm_last: Option<layout::Wid>,
     /// A workspace switch being timed: (target, when the key was pressed or the command came).
     timing: Option<(usize, f64)>,
+    /// The config file as last loaded (modified time, size), a change seen but not yet
+    /// loaded (reloaded once it stops changing), and when it was last checked.
+    cfg_stamp: Option<(std::time::SystemTime, u64)>,
+    cfg_changed: Option<(std::time::SystemTime, u64)>,
+    cfg_checked: f64,
+}
+
+/// The config file's modified time and size (following a symlinked file or folder).
+fn config_stamp() -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(config::path()).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// A macOS notification (config errors after an automatic reload).
+fn notify(title: &str, text: &str) {
+    let (title, text) = (title.to_string(), text.to_string());
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", "on run argv", "-e"])
+            .arg("display notification (item 2 of argv) with title (item 1 of argv)")
+            .args(["-e", "end run", &title, &text])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    });
 }
 
 thread_local! {
@@ -175,6 +200,8 @@ impl Daemon {
         }
         match args.first().copied() {
             Some("reload") => {
+                self.cfg_stamp = config_stamp();
+                self.cfg_changed = None;
                 let (cfg, errs) = config::Config::load();
                 self.model.set_config(cfg);
                 apply_mouse_settings(&self.model.cfg);
@@ -240,6 +267,35 @@ impl Daemon {
         }
         self.after(fx, &snap);
         res
+    }
+
+    /// Reload the config when its file is saved (like Hyprland). Checked twice a second;
+    /// loaded once the file has stopped changing, so a half-written save isn't read.
+    fn watch_config(&mut self) {
+        let now = ax::now();
+        if now - self.cfg_checked < 0.5 {
+            return;
+        }
+        self.cfg_checked = now;
+        let stamp = config_stamp();
+        if stamp.is_none() || stamp == self.cfg_stamp {
+            self.cfg_changed = None;
+            return;
+        }
+        if self.cfg_changed != stamp {
+            self.cfg_changed = stamp;
+            return;
+        }
+        match self.command("reload", None) {
+            Ok(_) => log("config changed: reloaded"),
+            Err(e) => {
+                log(format!("config changed: reloaded with problems:\n{e}"));
+                let first = e.lines().next().unwrap_or_default();
+                let more = e.lines().count() - 1;
+                let text = if more > 0 { format!("{first} (+{more} more: tessel reload)") } else { first.to_string() };
+                notify("tessel config", &text);
+            }
+        }
     }
 
     /// Log a slow workspace switch: from the key press (or command) until the last window
@@ -379,7 +435,10 @@ extern "C" fn app_event(kind: i32, pid: i32) {
 }
 
 extern "C" fn tick(_t: CFRunLoopTimerRef, _info: *mut c_void) {
-    with_d(|d| d.pass());
+    with_d(|d| {
+        d.watch_config();
+        d.pass()
+    });
 }
 
 extern "C" fn ffm_tick(_t: CFRunLoopTimerRef, _info: *mut c_void) {
@@ -587,6 +646,9 @@ fn daemon() {
             listed: String::new(),
             ffm_last: None,
             timing: None,
+            cfg_stamp: config_stamp(),
+            cfg_changed: None,
+            cfg_checked: 0.0,
         })
     });
     // Set up main-loop source and timers before starting taps / IPC server so no early wakeup is lost.
@@ -670,6 +732,71 @@ pub fn request(line: &str) -> Option<Result<String, String>> {
     Some(if status == "ok" { Ok(body.to_string()) } else { Err(body.to_string()) })
 }
 
+/// `tessel edit`: open the config in the user's editor. A terminal editor ($VISUAL or
+/// $EDITOR) runs here and the result is reloaded when it exits, with any problems shown;
+/// otherwise the default text editor opens and the daemon reloads on each save.
+fn edit_config() -> i32 {
+    use std::io::IsTerminal;
+    let path = config::path();
+    if !path.exists() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(
+            &path,
+            "# tessel config: every setting is described in config/tesselrc.example\n\n",
+        );
+    }
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .ok()
+        .filter(|e| !e.trim().is_empty());
+    match editor {
+        Some(ed) if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => {
+            // through the shell: EDITOR may carry arguments ("code --wait")
+            let ok = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("{ed} \"$1\""), "sh"])
+                .arg(&path)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                eprintln!("tessel: the editor ({ed}) failed");
+                return 1;
+            }
+            match request("reload") {
+                None => {
+                    println!("saved; tessel isn't running, so it will be used next time it starts");
+                    0
+                }
+                Some(Ok(_)) => {
+                    println!("config reloaded");
+                    0
+                }
+                Some(Err(e)) => {
+                    eprintln!("config reloaded with problems:\n{e}");
+                    1
+                }
+            }
+        }
+        _ => {
+            let ok = std::process::Command::new("/usr/bin/open")
+                .arg("-t")
+                .arg(&path)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                eprintln!("tessel: couldn't open {}", path.display());
+                return 1;
+            }
+            println!(
+                "opened {} in your text editor.\ntessel applies it each time you save; problems show as a notification (or run: tessel reload).",
+                path.display()
+            );
+            0
+        }
+    }
+}
+
 fn client(args: &[String]) -> i32 {
     match request(&args.join(" ")) {
         None => {
@@ -708,8 +835,11 @@ workspace:
   balance | rotate | mirror [x|y]
   show <window id>                go to that window's workspace and focus it
 
+config (~/.config/tessel/tesselrc; tessel reloads it whenever it's saved):
+  edit                            open it in your editor ($VISUAL/$EDITOR, or TextEdit)
+  reload                          re-read it now and show any problems
+
 daemon:
-  reload                          re-read ~/.config/tessel/tesselrc
   query                           workspaces, trees, windows
   workspaces                      tab-separated listing for menu bar plugins
   keys                            keyboard shortcuts (bind lines) and how often each fired
@@ -749,6 +879,7 @@ fn main() {
             std::process::exit(if ok { 0 } else { 1 });
         }
         Some("tour") => tour::run(),
+        Some("edit") => std::process::exit(edit_config()),
         Some("--version") => println!("tessel {}", env!("CARGO_PKG_VERSION")),
         None | Some("-h") | Some("--help") | Some("help") => println!("{HELP}"),
         _ => std::process::exit(client(&args)),
