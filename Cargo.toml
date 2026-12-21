@@ -3,7 +3,7 @@ name = "tessel"
 version = "2.0.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/bumblebottom/tessel"
+repository = "https://github.com/bumblebottom/Tessel-tiling"
 description = "A tiling window manager for macOS with Hyprland-style dwindle layout and virtual workspaces"
 
 [dependencies]

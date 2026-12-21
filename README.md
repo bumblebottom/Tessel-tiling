@@ -32,7 +32,7 @@ You need Xcode's command-line tools (`xcode-select --install`) and Rust
 ([rustup.rs](https://rustup.rs)).
 
 ```sh
-git clone https://github.com/bumblebottom/tessel.git
+git clone https://github.com/bumblebottom/Tessel-tiling.git tessel
 cd tessel
 ./install.sh
 ```
