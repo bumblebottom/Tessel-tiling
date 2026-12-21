@@ -3,6 +3,8 @@
 **Hyprland-style tiling for macOS.** tessel arranges your windows in a dwindle layout
 across instant virtual workspaces, all driven from one config file with built-in
 keybinds. It needs no SIP changes, no scripting addition and no skhd. Written in Rust.
+Coming from Hyprland? See [tessel and Hyprland](docs/hyprland.md) for a feature-by-feature
+comparison and a config translation table.
 
 > **Status: early.** Developed and tested on macOS 27 on Apple Silicon with one
 > display. Multiple displays are supported but have seen little testing. See
