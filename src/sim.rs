@@ -1862,3 +1862,110 @@ fn floating_window_off_to_the_side_is_left_alone() {
     s.run(1.0);
     assert_eq!(s.wins[0].wid, a);
 }
+
+#[test]
+fn floats_on_top_does_not_steal_focus_when_unmanaged_or_hidden_focused() {
+    // Unmanaged app / Spotlight / Desktop focused (`focused == None`): never steal focus.
+    let (mut s, a, _f) = float_over_tiles(cfg());
+    s.focused = None;
+    s.run(0.5);
+    assert_eq!(s.wins[0].wid, a);
+    assert_eq!(s.focused, None);
+
+    // Hidden workspace window focused (during FOLLOW_DELAY): never lift and restore focus
+    // to a hidden window.
+    let (mut s, a, _f) = float_over_tiles(cfg());
+    let h = s.open("HiddenApp");
+    s.run(0.3);
+    s.cmd("send 2").unwrap();
+    s.run(1.0);
+    s.raise(a);
+    s.focused = Some(h);
+    let snap = s.snapshot();
+    let fx = s.model.reconcile(&snap);
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::Lift { .. })),
+        "must not lift while hidden window has focus: {fx:?}"
+    );
+}
+
+#[test]
+fn floats_on_top_preserves_order_of_multiple_floats() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("TileApp");
+    s.run(0.3);
+    let f2 = s.open_with("FloatBack", |w| {
+        w.kind = Kind::Float;
+        w.frame = rect(300.0, 200.0, 400.0, 300.0);
+    });
+    s.run(0.3);
+    let f1 = s.open_with("FloatFront", |w| {
+        w.kind = Kind::Float;
+        w.frame = rect(350.0, 250.0, 400.0, 300.0);
+    });
+    s.run(1.0);
+    // f1 is in front of f2; click tile a so it covers both
+    s.focused = Some(a);
+    s.raise(a);
+    // First pass lifts at most one float (the back-most covered one: f2)
+    let snap = s.snapshot();
+    let fx = s.model.reconcile(&snap);
+    let lifts: Vec<_> = fx
+        .iter()
+        .filter(|e| matches!(e, Effect::Lift { .. }))
+        .collect();
+    assert_eq!(lifts.len(), 1, "at most one lift per pass: {lifts:?}");
+    assert!(matches!(
+        lifts[0],
+        Effect::Lift { wid, over, back: Some((bw, _)), .. } if *wid == f2 && *over == a && *bw == a
+    ));
+    s.apply(fx);
+    // Next pass lifts f1 above a (and above f2), preserving f1 > f2 > a and focus on a
+    s.run(0.5);
+    let order: Vec<Wid> = s.wins.iter().map(|w| w.wid).collect();
+    let p_f1 = order.iter().position(|&w| w == f1).unwrap();
+    let p_f2 = order.iter().position(|&w| w == f2).unwrap();
+    let p_a = order.iter().position(|&w| w == a).unwrap();
+    assert!(p_f1 < p_f2 && p_f2 < p_a, "expected f1 < f2 < a, got {order:?}");
+    assert_eq!(s.focused, Some(a));
+}
+
+#[test]
+fn floats_on_top_same_app_uses_raise_not_lift() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("Terminal");
+    s.run(0.3);
+    let f = s.open_with("Terminal", |w| {
+        w.kind = Kind::Float;
+        w.frame = rect(300.0, 200.0, 400.0, 300.0);
+    });
+    s.run(1.0);
+    s.focused = Some(a);
+    s.raise(a);
+    let snap = s.snapshot();
+    let fx = s.model.reconcile(&snap);
+    assert!(
+        fx.iter().any(|e| matches!(e, Effect::Raise { wid, .. } if *wid == f)),
+        "expected Raise for same-app float, got {fx:?}"
+    );
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::Lift { .. })),
+        "should not Lift when only covered by same app: {fx:?}"
+    );
+}
+
+#[test]
+fn listing_includes_active_empty_workspace_past_config_limit() {
+    let mut c = cfg();
+    c.workspaces = 5;
+    let mut s = Sim::new(c);
+    let _a = s.open("kitty");
+    s.run(0.3);
+    s.cmd("workspace 7").unwrap();
+    s.run(0.3);
+    let listing = s.model.listing();
+    assert!(
+        listing.lines().any(|l| l.starts_with("workspace\t7\t1\t1\t")),
+        "active empty workspace 7 missing from listing:\n{listing}"
+    );
+}

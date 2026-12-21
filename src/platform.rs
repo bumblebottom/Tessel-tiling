@@ -13,6 +13,7 @@ use crate::layout::Wid;
 use crate::model::{Effect, Kind, Monitor, Snapshot, WinInfo};
 use crate::sky;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
 
@@ -60,6 +61,19 @@ pub fn app_name(pid: i32) -> String {
 
 // ---------------------------------------------------------------------- workers
 
+/// Bumped whenever tessel intentionally moves focus (a stale `Lift` must not restore
+/// focus to an older window afterwards).
+static FOCUS_GEN: AtomicU64 = AtomicU64::new(0);
+/// At most one `Job::Lift` runs at a time across all per-app workers.
+static LIFTING: AtomicBool = AtomicBool::new(false);
+
+struct LiftGuard;
+impl Drop for LiftGuard {
+    fn drop(&mut self) {
+        LIFTING.store(false, Ordering::Release);
+    }
+}
+
 enum Job {
     /// Create the app's observer (app-level notifications) and watch already-resolved windows.
     Observe(AXObserverCallback, Vec<Cf>),
@@ -74,9 +88,16 @@ enum Job {
         seq: u64,
     },
     Raise(Cf),
-    /// Activate the app and raise the window (in that order: together they put it in
-    /// front of other apps' windows), then give focus back (pid, window) unraised.
-    Lift(Wid, Cf, Option<(i32, Wid)>),
+    /// Activate the app and raise the window in front of `over`, then give focus back to
+    /// `back` (pid, window) unraised if `focus_gen` is still current.
+    Lift {
+        wid: Wid,
+        el: Cf,
+        over: Wid,
+        back: Option<(i32, Wid)>,
+        focus_gen: u64,
+        _guard: LiftGuard,
+    },
     Close(Cf),
     Title(Wid, Cf),
 }
@@ -190,9 +211,18 @@ fn worker(pid: i32, rx: Receiver<Job>) {
                         ax::perform(&el, "AXRaise");
                     }
                 }
-                Job::Lift(wid, el, back) => {
-                    if !ax::is_slow(pid) {
-                        sky::lift(pid, wid, &el, back);
+                Job::Lift {
+                    wid,
+                    el,
+                    over,
+                    back,
+                    focus_gen,
+                    _guard,
+                } => {
+                    if !ax::is_slow(pid) && FOCUS_GEN.load(Ordering::Acquire) == focus_gen {
+                        sky::lift(pid, wid, &el, over, back, || {
+                            FOCUS_GEN.load(Ordering::Acquire) == focus_gen
+                        });
                     }
                 }
                 Job::Close(el) => {
@@ -435,6 +465,7 @@ impl Platform {
             .collect();
         for w in gone {
             self.inflight.remove(&w);
+            self.sent_at.remove(&w);
             self.resolving.remove(&w);
             self.not_found.remove(&w);
             self.ignored.remove(&w);
@@ -760,6 +791,7 @@ impl Platform {
         self.ignored.retain(|w| alive(w));
         self.resolving.retain(|w, _| alive(w));
         self.inflight.retain(|w, _| alive(w));
+        self.sent_at.retain(|w, _| alive(w));
         // a minimized window comes back with Deminiaturized; a destroyed one vanishes. Keep
         // marks only while the window server still has the window.
         self.gone.retain(|w, _| alive(w));
@@ -844,10 +876,11 @@ impl Platform {
                         },
                     ) {
                         self.inflight.insert(wid, seq);
-                        self.sent_at.entry(wid).or_insert_with(ax::now);
+                        self.sent_at.insert(wid, ax::now());
                     }
                 }
                 Effect::Focus { wid, pid } => {
+                    FOCUS_GEN.fetch_add(1, Ordering::Release);
                     sky::focus_window(pid, wid);
                     self.focused = Some(wid);
                     self.focus_dirty = true;
@@ -856,6 +889,7 @@ impl Platform {
                     }
                 }
                 Effect::FocusNoRaise { wid, pid } => {
+                    FOCUS_GEN.fetch_add(1, Ordering::Release);
                     let cur = self
                         .focused
                         .and_then(|f| self.wins.get(&f).map(|x| (x.pid, f)));
@@ -867,17 +901,41 @@ impl Platform {
                         self.send(pid, Job::Raise(el));
                     }
                 }
-                Effect::Lift { wid, pid, back } => {
+                Effect::Lift {
+                    wid,
+                    pid,
+                    over,
+                    back,
+                } => {
                     if sky::popup_open() {
                         continue; // a menu is open: activating another app would close it
                     }
+                    let Some(el) = self.wins.get(&wid).map(|x| x.el.clone()) else {
+                        continue;
+                    };
+                    if LIFTING
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        continue; // another lift is in flight; next pass will catch this one
+                    }
+                    let focus_gen = FOCUS_GEN.load(Ordering::Acquire);
                     // on the app's worker: it waits for the app, never the main loop
                     let back = back.map(|(bw, bpid)| (bpid, bw));
-                    if let Some(el) = self.wins.get(&wid).map(|x| x.el.clone()) {
-                        self.send(pid, Job::Lift(wid, el, back));
+                    if self.send(
+                        pid,
+                        Job::Lift {
+                            wid,
+                            el,
+                            over,
+                            back,
+                            focus_gen,
+                            _guard: LiftGuard,
+                        },
+                    ) {
+                        self.focused = Some(back.map_or(wid, |b| b.1));
+                        self.focus_dirty = true;
                     }
-                    self.focused = Some(back.map_or(wid, |b| b.1));
-                    self.focus_dirty = true;
                 }
                 Effect::Close { wid, pid } => {
                     if let Some(el) = self.wins.get(&wid).map(|x| x.el.clone()) {
@@ -885,6 +943,7 @@ impl Platform {
                     }
                 }
                 Effect::FocusNothing => {
+                    FOCUS_GEN.fetch_add(1, Ordering::Release);
                     // Finder with no window in front: the desktop has focus
                     let finder =
                         unsafe { tessel_pid_for_bundle(c"com.apple.finder".as_ptr() as *const u8) };
@@ -954,6 +1013,7 @@ impl Platform {
 /// `tessel rescue` (no daemon needed): move every window left in a hiding corner back
 /// onto the main display.
 pub fn rescue() -> usize {
+    ax::set_global_timeout();
     let mons = monitors();
     let Some(main) = mons.first().cloned() else {
         return 0;

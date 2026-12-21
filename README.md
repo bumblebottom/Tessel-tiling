@@ -42,8 +42,9 @@ This builds tessel into `~/.local/bin/tessel`, installs a small launcher app at
 `config/tesselrc.example` if you don't have one, and starts tessel as a login agent.
 
 Then allow **Tessel** in System Settings › Privacy & Security › **Accessibility** (and
-**Input Monitoring** if macOS asks). tessel starts by itself a few seconds later.
-Put `~/.local/bin` on your `PATH` to use the `tessel` command.
+**Input Monitoring** if macOS asks; if you grant Input Monitoring after tessel has
+already started, run `tessel reload` to activate shortcuts). tessel starts by itself a
+few seconds later. Put `~/.local/bin` on your `PATH` to use the `tessel` command.
 
 **Coming from yabai or skhd?** Run `./cutover.sh` after installing. It stops yabai and
 skhd and keeps them from starting at login; your configs are left alone.
@@ -169,7 +170,9 @@ bind ctrl-t app (?i)^firefox$ key cmd-t   # only in Firefox: send Cmd+T instead
 tessel posts the distributed notification `io.github.bumblebottom.tessel.changed`
 whenever workspaces, their windows or layouts change, and `tessel workspaces` prints a
 tab-separated listing. `contrib/swiftbar-space.sh` is a ready-made
-[SwiftBar](https://github.com/swiftbar/SwiftBar) plugin.
+[SwiftBar](https://github.com/swiftbar/SwiftBar) plugin (refresh it on switch via
+`on_workspace_change open -g "swiftbar://refreshplugin?name=swiftbar-space"` or a
+SwiftBar schedule suffix).
 
 `contrib/animations-off.sh` turns off macOS window animations (it saves your current
 values to `animations-restore.sh` first), which makes tiling feel snappier.

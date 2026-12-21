@@ -218,40 +218,72 @@ pub fn popup_open() -> bool {
     false
 }
 
-/// Is window `a` in front of window `b` (both on screen)?
-pub fn in_front_of(a: CGWindowID, b: CGWindowID) -> bool {
-    let opt = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
-    let Some(list) = Cf::own(unsafe { CGWindowListCopyWindowInfo(opt, 0) }) else {
-        return false;
-    };
-    for d in cf::array_items(list.0) {
-        let id = unsafe { cf::number_i64(cf::dict_get(d, kCGWindowNumber)) }.unwrap_or(-1);
-        if id == i64::from(a) {
-            return true;
-        }
-        if id == i64::from(b) {
-            return false;
-        }
-    }
-    false
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Order {
+    InFront,
+    Behind,
+    Missing,
 }
 
-/// Bring `wid` (of app `pid`) in front of other apps' windows, then give keyboard focus
-/// back to `back` without raising it. An app orders its window front itself, shortly
-/// after it's activated and raised: focus goes back once that has happened (or after 300 ms).
-pub fn lift(pid: i32, wid: CGWindowID, el: &crate::cf::Cf, back: Option<(i32, CGWindowID)>) {
+/// Relative z-order of `a` and `b` on screen.
+fn order_vs(a: CGWindowID, b: CGWindowID) -> Order {
+    let opt = kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
+    let Some(list) = Cf::own(unsafe { CGWindowListCopyWindowInfo(opt, 0) }) else {
+        return Order::Missing;
+    };
+    let (mut pos_a, mut pos_b) = (None, None);
+    for (i, d) in cf::array_items(list.0).into_iter().enumerate() {
+        let id = unsafe { cf::number_i64(cf::dict_get(d, kCGWindowNumber)) }.unwrap_or(-1);
+        if id == i64::from(a) {
+            pos_a = Some(i);
+            if pos_b.is_some() {
+                break;
+            }
+        } else if id == i64::from(b) {
+            pos_b = Some(i);
+            if pos_a.is_some() {
+                break;
+            }
+        }
+    }
+    match (pos_a, pos_b) {
+        (Some(pa), Some(pb)) => {
+            if pa < pb {
+                Order::InFront
+            } else {
+                Order::Behind
+            }
+        }
+        _ => Order::Missing,
+    }
+}
+
+/// Bring `wid` (of app `pid`) in front of `over`, then give keyboard focus back to `back`
+/// without raising it (unless `still_current()` became false while waiting). An app orders
+/// its window front itself, shortly after it's activated and raised: focus goes back once
+/// that has happened (or after 300 ms).
+pub fn lift(
+    pid: i32,
+    wid: CGWindowID,
+    el: &crate::cf::Cf,
+    over: CGWindowID,
+    back: Option<(i32, CGWindowID)>,
+    still_current: impl Fn() -> bool,
+) {
     focus_window(pid, wid);
     crate::ax::perform(el, "AXRaise");
     let Some((bpid, bwid)) = back.filter(|b| b.1 != wid) else {
         return;
     };
-    for _ in 0..60 {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        if in_front_of(wid, bwid) {
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        if !still_current() || order_vs(wid, over) != Order::Behind {
             break;
         }
     }
-    focus_without_raise(bpid, bwid, Some((pid, wid)));
+    if still_current() {
+        focus_without_raise(bpid, bwid, Some((pid, wid)));
+    }
 }
 
 /// Make an app frontmost without bringing any of its windows forward (an empty

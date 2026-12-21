@@ -1,25 +1,25 @@
 #!/bin/bash
-# <swiftbar.title>tessel desktops</swiftbar.title>
+# <swiftbar.title>tessel workspaces</swiftbar.title>
 # <swiftbar.hideAbout>true</swiftbar.hideAbout>
 # <swiftbar.hideRunInTerminal>true</swiftbar.hideRunInTerminal>
 # <swiftbar.hideLastUpdated>true</swiftbar.hideLastUpdated>
 # <swiftbar.hideDisablePlugin>true</swiftbar.hideDisablePlugin>
 # <swiftbar.refreshOnOpen>true</swiftbar.refreshOnOpen>
 #
-# Menu bar icon with the current desktop number. Click it for every desktop with a
-# pop-out of its windows: pick a desktop to switch to it, or a window to jump to it.
-# Data comes from the tessel daemon (`tessel desktops`); tessel's on_space_change hook
-# refreshes this plugin whenever the desktop changes.
+# Menu bar icon with the current workspace number. Click it for every workspace with a
+# pop-out of its windows: pick a workspace to switch to it, or a window to jump to it.
+# Data comes from the tessel daemon (`tessel workspaces`); refresh on switch via
+# `on_workspace_change open -g "swiftbar://refreshplugin?name=swiftbar-space"` in tesselrc.
 
 TESSEL="$HOME/.local/bin/tessel"
 
-# menu actions: switch desktop / jump to a window, then refresh once the switch landed
-if [ "$1" = "desktop" ] || [ "$1" = "show" ]; then
+# menu actions: switch workspace / jump to a window, then refresh once the switch landed
+if [ "$1" = "workspace" ] || [ "$1" = "desktop" ] || [ "$1" = "show" ]; then
   "$TESSEL" "$1" "$2"
   exit 0
 fi
 
-if ! data=$("$TESSEL" desktops 2>/dev/null); then
+if ! data=$("$TESSEL" workspaces 2>/dev/null); then
   echo "? | sfimage=questionmark.square"
   echo "---"
   echo "tessel is not running | color=red"
@@ -38,18 +38,18 @@ echo "---"
 
 clean() { local s="${1//|/}"; s="${s//$'\r'/}"; s="${s//$'\xc2\xa0'/ }"; [ ${#s} -gt 70 ] && s="${s:0:67}..."; printf '%s' "$s"; }
 
-# Pass 1: summary line per desktop. Pass 2 (inline): its pop-out of windows.
+# Pass 1: summary line per workspace. Pass 2 (inline): its pop-out of windows.
 desk="" ; apps="" ; items=()
 flush() {
   [ -z "$desk" ] && return
-  local label="Desktop $desk"
+  local label="Workspace $desk"
   [ -n "$apps" ] && label="$label — $(clean "$apps")" || label="$label — empty"
   if [ "$desk" = "$current" ]; then
     echo "$label | checked=true"
   else
     echo "$label"
   fi
-  echo "--Go to Desktop $desk | bash='$0' param1=desktop param2=$desk terminal=false sfimage=arrow.right.square"
+  echo "--Go to Workspace $desk | bash='$0' param1=workspace param2=$desk terminal=false sfimage=arrow.right.square"
   echo "-----"
   if [ ${#items[@]} -eq 0 ]; then
     echo "--No windows | color=gray"

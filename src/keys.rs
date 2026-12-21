@@ -458,6 +458,11 @@ pub fn input_monitoring(ask: bool) -> bool {
     unsafe { CGPreflightListenEventAccess() || (ask && CGRequestListenEventAccess()) }
 }
 
+/// Whether the keyboard event tap is currently installed and running.
+pub fn tap_running() -> bool {
+    TAP.load(Ordering::SeqCst) != 0
+}
+
 /// Start the keyboard tap on its own thread. `run` receives tessel commands (any
 /// thread; it must hand them to the main loop). Returns false if the tap cannot be
 /// created (no Accessibility).

@@ -11,6 +11,16 @@
 set -e
 cd "$(dirname "$0")"
 LABEL=io.github.bumblebottom.tessel
+REBUILD_APP=0
+RESTART=1
+for arg in "$@"; do
+  case "$arg" in
+    --app) REBUILD_APP=1 ;;
+    --no-restart) RESTART=0 ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
 cargo build --release
 mkdir -p ~/.local/bin
 cp target/release/tessel ~/.local/bin/tessel.new
@@ -19,7 +29,7 @@ clang -O2 -o ~/.local/bin/lockscreen.new tools/lockscreen.c
 mv ~/.local/bin/lockscreen.new ~/.local/bin/lockscreen
 
 APP=/Applications/Tessel.app
-if [ "$1" = "--app" ] || [ ! -x "$APP/Contents/MacOS/tessel" ]; then
+if [ "$REBUILD_APP" = 1 ] || [ ! -x "$APP/Contents/MacOS/tessel" ]; then
   clang -O2 -framework ApplicationServices -o launcher/tessel-launcher launcher/launcher.c
   mkdir -p "$APP/Contents/MacOS"
   cp Info.plist "$APP/Contents/Info.plist"
@@ -34,21 +44,31 @@ if [ "$1" = "--app" ] || [ ! -x "$APP/Contents/MacOS/tessel" ]; then
   fi
 fi
 
-PLIST=~/Library/LaunchAgents/$LABEL.plist
-mkdir -p ~/Library/LaunchAgents
-cp $LABEL.plist "$PLIST"
-if [ "$1" != "--no-restart" ] && [ "$2" != "--no-restart" ]; then
-  launchctl bootout gui/$(id -u)/$LABEL 2>/dev/null || true
-  # bootout returns before the job is fully gone: retry the bootstrap briefly
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    launchctl bootstrap gui/$(id -u) "$PLIST" 2>/dev/null && break
-    sleep 0.5
-  done
-fi
 mkdir -p ~/.config/tessel
 if [ ! -f ~/.config/tessel/tesselrc ]; then
   cp config/tesselrc.example ~/.config/tessel/tesselrc
   echo "wrote ~/.config/tessel/tesselrc (from config/tesselrc.example)"
+fi
+
+PLIST=~/Library/LaunchAgents/$LABEL.plist
+mkdir -p ~/Library/LaunchAgents
+cp $LABEL.plist "$PLIST"
+if [ "$RESTART" = 1 ]; then
+  U=$(id -u)
+  launchctl enable gui/$U/$LABEL 2>/dev/null || true
+  launchctl bootout gui/$U/$LABEL 2>/dev/null || true
+  # bootout returns before the job is fully gone: retry the bootstrap briefly
+  started=0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if launchctl bootstrap gui/$U "$PLIST" 2>/dev/null; then
+      started=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$started" = 0 ]; then
+    echo "warning: could not start launch agent $LABEL (try: launchctl bootstrap gui/$U $PLIST)" >&2
+  fi
 fi
 echo "installed. Logs: /tmp/tessel.log"
 echo "New to tessel? Once it's allowed in Accessibility, run: tessel tour"

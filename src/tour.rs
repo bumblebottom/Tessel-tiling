@@ -125,7 +125,7 @@ Workspaces are tessel's own, not macOS desktops: switching is instant, with no s
 animation. Windows of hidden workspaces are parked in a screen corner, and quitting
 tessel brings them all back. Cmd+Tab or the Dock to a window on another workspace takes
 you there. `workspace back` returns to the previous one.",
-        show: &["workspace "],
+        show: &["workspace ", "desktop "],
         fallback: "Run `tessel workspace 2`, then `tessel workspace back`.",
         wait: Wait::AwayAndBack,
         todo: "Switch to another workspace, then come back here.",
@@ -267,19 +267,26 @@ fn parse_bindings(text: &str) -> Vec<Binding> {
         .collect()
 }
 
-fn bindings() -> Vec<Binding> {
-    let Some(Ok(text)) = crate::request("keys") else {
-        return vec![];
-    };
-    parse_bindings(&text)
+fn keys_output() -> Option<String> {
+    crate::request("keys")?.ok()
 }
 
-fn hits(prefixes: &[&str]) -> usize {
-    bindings()
-        .iter()
-        .filter(|b| prefixes.iter().any(|p| b.action.starts_with(p)))
-        .map(|b| b.hits)
-        .sum()
+fn tap_off_header(text: &str) -> bool {
+    text.lines().next().is_some_and(|l| l.contains("not running"))
+}
+
+fn bindings() -> Option<Vec<Binding>> {
+    Some(parse_bindings(&keys_output()?))
+}
+
+fn hits(prefixes: &[&str]) -> Option<usize> {
+    Some(
+        bindings()?
+            .iter()
+            .filter(|b| prefixes.iter().any(|p| b.action.starts_with(p)))
+            .map(|b| b.hits)
+            .sum(),
+    )
 }
 
 /// (active workspace, windows on each workspace).
@@ -303,15 +310,14 @@ fn workspaces() -> Option<(usize, BTreeMap<usize, usize>)> {
     Some((active, counts))
 }
 
-fn grabs() -> usize {
-    match crate::request("counters") {
-        Some(Ok(t)) => t
-            .split_whitespace()
+fn grabs() -> Option<usize> {
+    let t = crate::request("counters")?.ok()?;
+    Some(
+        t.split_whitespace()
             .nth(1)
             .and_then(|n| n.parse().ok())
             .unwrap_or(0),
-        _ => 0,
-    }
+    )
 }
 
 fn truncate_action(action: &str, max: usize) -> String {
@@ -326,7 +332,7 @@ fn truncate_action(action: &str, max: usize) -> String {
 /// The shortcuts for a step, grouped by action: "focus west   Option+H  Option+←".
 fn shortcut_lines(ui: &Ui, prefixes: &[&str]) -> Vec<String> {
     let mut by_action: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for b in bindings() {
+    for b in bindings().unwrap_or_default() {
         if prefixes.iter().any(|p| b.action.starts_with(p)) {
             by_action.entry(b.action).or_default().push(pretty(&b.combo));
         }
@@ -370,11 +376,11 @@ fn stdin_lines() -> Receiver<Input> {
 /// Wait for a step. Returns false if the user quit.
 fn wait(step: &Step, input: &Receiver<Input>, ui: &Ui) -> bool {
     let home = workspaces().map(|w| w.0).unwrap_or(1);
-    let start_hits = match step.wait {
-        Wait::Hits(p, _) => hits(p),
+    let mut start_hits = match step.wait {
+        Wait::Hits(p, _) => hits(p).unwrap_or(0),
         _ => 0,
     };
-    let start_grabs = grabs();
+    let start_grabs = grabs().unwrap_or(0);
     let mut left_home = false;
     loop {
         match input.try_recv() {
@@ -382,28 +388,37 @@ fn wait(step: &Step, input: &Receiver<Input>, ui: &Ui) -> bool {
             Ok(Input::Quit) | Err(TryRecvError::Disconnected) => return false,
             Err(TryRecvError::Empty) => {}
         }
-        let done = match step.wait {
-            Wait::Enter => false,
-            Wait::Windows(n) => workspaces().is_some_and(|(_, c)| c.get(&home).copied().unwrap_or(0) >= n),
-            Wait::Hits(p, n) => hits(p) >= start_hits + n,
-            Wait::AwayAndBack => match workspaces() {
-                Some((active, _)) if active != home => {
+        let status = match step.wait {
+            Wait::Enter => crate::request("counters").map(|_| false),
+            Wait::Windows(n) => {
+                workspaces().map(|(_, c)| c.get(&home).copied().unwrap_or(0) >= n)
+            }
+            Wait::Hits(p, n) => hits(p).map(|cur| {
+                // `tessel reload` resets hit counters to 0: track the lower baseline
+                start_hits = start_hits.min(cur);
+                cur >= start_hits + n
+            }),
+            Wait::AwayAndBack => workspaces().map(|(active, _)| {
+                if active != home {
                     left_home = true;
                     false
+                } else {
+                    left_home
                 }
-                Some((active, _)) => left_home && active == home,
-                None => false,
-            },
-            Wait::Grab => grabs() > start_grabs,
+            }),
+            Wait::Grab => grabs().map(|g| g > start_grabs),
         };
-        if done {
-            println!("  {}", ui.green("✓ nice"));
-            std::thread::sleep(Duration::from_millis(600));
-            return true;
-        }
-        if crate::request("counters").is_none() {
-            println!("  tessel stopped running; see /tmp/tessel.log");
-            return false;
+        match status {
+            None => {
+                println!("  tessel stopped running; see /tmp/tessel.log");
+                return false;
+            }
+            Some(true) => {
+                println!("  {}", ui.green("✓ nice"));
+                std::thread::sleep(Duration::from_millis(600));
+                return true;
+            }
+            Some(false) => {}
         }
         std::thread::sleep(Duration::from_millis(150));
     }
@@ -431,10 +446,17 @@ pub fn run() {
         "{}",
         ui.dim("are read from your config. Press Enter to skip a step, or q then Enter to quit.")
     );
-    if bindings().is_empty() {
-        println!();
-        println!("You have no keyboard shortcuts yet: add `bind` lines to ~/.config/tessel/tesselrc");
-        println!("(see config/tesselrc.example), run `tessel reload`, then start the tour again.");
+    if let Some(keys_text) = keys_output() {
+        if tap_off_header(&keys_text) {
+            println!();
+            println!("Keyboard shortcuts are off (the keyboard tap is not running):");
+            println!("  Allow Tessel in System Settings > Privacy & Security > Input Monitoring,");
+            println!("  then run `tessel reload` (or restart tessel) and start the tour again.");
+        } else if parse_bindings(&keys_text).is_empty() {
+            println!();
+            println!("You have no keyboard shortcuts yet: add `bind` lines to ~/.config/tessel/tesselrc");
+            println!("(see config/tesselrc.example), run `tessel reload`, then start the tour again.");
+        }
     }
     let input = stdin_lines();
     let total = STEPS.len();
@@ -508,6 +530,15 @@ mod tests {
         assert_eq!(bs[0].combo, "alt-h");
         assert_eq!(bs[0].action, "focus west");
         assert_eq!(bs[1].action, "key cmd-t");
+    }
+
+    #[test]
+    fn tap_off_header_detected() {
+        assert!(tap_off_header(
+            "the keyboard tap is not running (see /tmp/tessel.log): shortcuts are off\n    0  alt-h  focus west\n"
+        ));
+        assert!(!tap_off_header("42 key presses seen\n    3  alt-h  focus west\n"));
+        assert!(!tap_off_header("no bindings loaded\n"));
     }
 
     #[test]
