@@ -1,0 +1,88 @@
+# tessel config: ~/.config/tessel/tesselrc. Apply edits with `tessel reload`.
+# Lines are `setting value`; `#` starts a comment.
+
+# ---- layout ----
+gap 10                     # between windows
+padding 10 10 10 10        # screen edges: top bottom left right
+split_ratio 0.5
+workspaces 9               # how many workspaces `tessel workspaces` lists
+layout dwindle             # new workspaces: dwindle | stack | float
+# tile_workspaces 1 2 3    # only these workspaces tile; the rest float
+
+# ---- mouse ----
+mouse_modifier alt         # alt+drag moves a window, alt+right-drag resizes it (off to disable)
+focus_follows_mouse off    # on: focus (without raising) the window under the pointer
+
+# ---- floating windows (app / title regex, "!" negates) ----
+float app ^System Settings$
+float app ^System Information$
+float app ^Calculator$
+float app ^Archive Utility$
+float title (Settings|Preferences)$
+
+# ---- hook ----
+# on_workspace_change <shell command>   (runs after every workspace switch)
+
+# ---- keyboard shortcuts ----
+# bind <mods-key> [app <regex>] <tessel command | exec <shell command> | key <mods-key>>
+# mods: alt cmd ctrl shift, joined with +. `tessel keys` lists them with hit counts.
+# Note: alt+letter normally types special characters; bound combos no longer do.
+
+# focus / swap / resize (vim keys and arrows)
+bind alt-h focus west
+bind alt-j focus south
+bind alt-k focus north
+bind alt-l focus east
+bind alt-left focus west
+bind alt-down focus south
+bind alt-up focus north
+bind alt-right focus east
+bind shift+alt-h swap west
+bind shift+alt-j swap south
+bind shift+alt-k swap north
+bind shift+alt-l swap east
+bind ctrl+alt-h resize west 40
+bind ctrl+alt-j resize south 40
+bind ctrl+alt-k resize north 40
+bind ctrl+alt-l resize east 40
+
+# window state
+bind alt-f zoom
+bind alt-t float
+bind alt-s split
+bind alt-r rotate
+bind alt-e balance
+bind shift+alt-q close
+
+# layouts (per workspace)
+bind alt-space layout toggle-float
+bind alt-y layout toggle-stack
+
+# workspaces: Alt+N shows N, Shift+Alt+N sends the focused window there (you stay)
+bind alt-1 workspace 1
+bind alt-2 workspace 2
+bind alt-3 workspace 3
+bind alt-4 workspace 4
+bind alt-5 workspace 5
+bind alt-6 workspace 6
+bind alt-7 workspace 7
+bind alt-8 workspace 8
+bind alt-9 workspace 9
+bind alt-tab workspace back
+bind shift+alt-1 send 1
+bind shift+alt-2 send 2
+bind shift+alt-3 send 3
+bind shift+alt-4 send 4
+bind shift+alt-5 send 5
+bind shift+alt-6 send 6
+bind shift+alt-7 send 7
+bind shift+alt-8 send 8
+bind shift+alt-9 send 9
+
+# apps
+bind alt-return exec open -na Terminal
+# bind shift+cmd-l exec lockscreen                 # lock the screen (tools/lockscreen.c)
+# bind ctrl-t app (?i)^firefox$ key cmd-t           # app-specific: only while Firefox is in front
+
+# restart tessel
+bind shift+alt-r exec launchctl kickstart -k gui/$(id -u)/io.github.bumblebottom.tessel

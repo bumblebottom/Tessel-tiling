@@ -1,0 +1,370 @@
+//! Config file: ~/.config/tessel/tesselrc. One setting per line. `#` starts a comment
+//! (whole line, or after whitespace; hook commands take the rest of the line as-is).
+//!
+//!   gap 10                    # between windows (Hyprland gaps_in)
+//!   padding 10 10 10 10       # screen edges: top bottom left right (gaps_out)
+//!   split_ratio 0.5
+//!   workspaces 5              # how many workspaces listings show (any number works)
+//!   layout dwindle            # default layout of a workspace: dwindle | stack | float
+//!   tile_workspaces 1 2 3     # only these workspaces tile by default (alias: desktops)
+//!   float app ^Calculator$    # rules: app / title regex, window floats ("!" negates)
+//!   float title (Settings|Preferences)$
+//!   float app ^Steam$ title !^Steam$
+//!   on_workspace_change <shell command>   # alias: on_space_change
+//!   mouse_modifier alt        # alt+drag moves, alt+right-drag resizes (off to disable)
+//!   focus_follows_mouse on    # focus (without raising) the window under the pointer
+//!   hide_corner auto          # where hidden workspaces park windows: auto | left | right
+//!   bind alt-h focus west     # keyboard shortcut (see keys.rs: exec / key / app)
+use regex_lite::Regex;
+
+pub const MOD_SHIFT: u64 = 0x0002_0000;
+pub const MOD_CTRL: u64 = 0x0004_0000;
+pub const MOD_ALT: u64 = 0x0008_0000;
+pub const MOD_CMD: u64 = 0x0010_0000;
+
+#[derive(Clone, Debug)]
+pub struct Matcher {
+    re: Regex,
+    negate: bool,
+}
+
+impl std::fmt::Display for Matcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}{}", if self.negate { "!" } else { "" }, self.re.as_str())
+    }
+}
+
+impl Matcher {
+    pub fn parse(s: &str) -> Result<Matcher, String> {
+        let (negate, pat) = match s.strip_prefix('!') {
+            Some(p) => (true, p),
+            None => (false, s),
+        };
+        Regex::new(pat)
+            .map(|re| Matcher { re, negate })
+            .map_err(|e| format!("bad regex {pat:?}: {e}"))
+    }
+    pub fn matches(&self, s: &str) -> bool {
+        self.re.is_match(s) != self.negate
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Rule {
+    pub app: Option<Matcher>,
+    pub title: Option<Matcher>,
+}
+
+impl Rule {
+    pub fn matches(&self, app: &str, title: &str) -> bool {
+        self.app.as_ref().is_none_or(|m| m.matches(app))
+            && self.title.as_ref().is_none_or(|m| m.matches(title))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutKind {
+    Dwindle,
+    Stack,
+    Float,
+}
+
+impl LayoutKind {
+    pub fn parse(s: &str) -> Option<LayoutKind> {
+        match s {
+            "dwindle" | "bsp" | "tile" | "tiling" => Some(LayoutKind::Dwindle),
+            "stack" | "monocle" => Some(LayoutKind::Stack),
+            "float" | "floating" => Some(LayoutKind::Float),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            LayoutKind::Dwindle => "dwindle",
+            LayoutKind::Stack => "stack",
+            LayoutKind::Float => "float",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Corner {
+    Auto,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub gap: f64,
+    pub padding: [f64; 4],
+    pub split_ratio: f64,
+    pub workspaces: usize,
+    pub layout: LayoutKind,
+    pub tile_workspaces: Option<Vec<usize>>,
+    pub float_rules: Vec<Rule>,
+    pub on_workspace_change: Option<String>,
+    pub mouse_modifier: u64,
+    pub focus_follows_mouse: bool,
+    pub hide_corner: Corner,
+    /// Keyboard shortcuts (`bind`), in file order.
+    pub binds: Vec<crate::keys::Bind>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            gap: 10.0,
+            padding: [10.0; 4],
+            split_ratio: 0.5,
+            workspaces: 5,
+            layout: LayoutKind::Dwindle,
+            tile_workspaces: None,
+            float_rules: vec![],
+            on_workspace_change: None,
+            mouse_modifier: 0,
+            focus_follows_mouse: false,
+            hide_corner: Corner::Auto,
+            binds: vec![],
+        }
+    }
+}
+
+pub fn path() -> std::path::PathBuf {
+    let home = std::env::var("HOME").unwrap_or_default();
+    std::path::PathBuf::from(home).join(".config/tessel/tesselrc")
+}
+
+pub fn parse_modifier(s: &str) -> Option<u64> {
+    if s == "off" || s == "none" {
+        return Some(0);
+    }
+    s.split('+').try_fold(0u64, |m, part| {
+        Some(
+            m | match part.trim() {
+                "alt" | "option" | "opt" => MOD_ALT,
+                "cmd" | "command" => MOD_CMD,
+                "ctrl" | "control" => MOD_CTRL,
+                "shift" => MOD_SHIFT,
+                _ => return None,
+            },
+        )
+    })
+}
+
+impl Config {
+    /// Layout a workspace starts with.
+    pub fn initial_layout(&self, ws: usize) -> LayoutKind {
+        match &self.tile_workspaces {
+            Some(list) if !list.contains(&ws) => LayoutKind::Float,
+            _ => self.layout,
+        }
+    }
+
+    pub fn floats(&self, app: &str, title: &str) -> bool {
+        self.float_rules.iter().any(|r| r.matches(app, title))
+    }
+
+    pub fn load() -> (Config, Vec<String>) {
+        Config::parse(&std::fs::read_to_string(path()).unwrap_or_default())
+    }
+
+    pub fn parse(text: &str) -> (Config, Vec<String>) {
+        let mut errs = vec![];
+        let mut c = Config::default();
+        for (n, raw) in text.lines().enumerate() {
+            let mut line = raw.trim();
+            if line.starts_with('#') {
+                continue;
+            }
+            // hooks and shell bindings take the rest of the line as-is (it may hold '#')
+            let is_hook = line.starts_with("on_space_change")
+                || line.starts_with("on_workspace_change")
+                || line
+                    .strip_prefix("bind")
+                    .is_some_and(|r| r.starts_with(char::is_whitespace) && crate::keys::is_exec(r));
+            if !is_hook {
+                // trailing comment: " # ..." (a shell command may contain '#', so not there)
+                if let Some(i) = line.find(" #").or_else(|| line.find("\t#")) {
+                    line = line[..i].trim_end();
+                }
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let (key, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            let rest = rest.trim();
+            let nums = || {
+                rest.split_whitespace()
+                    .map(|v| {
+                        v.parse::<f64>()
+                            .ok()
+                            .filter(|n| n.is_finite() && *n >= 0.0 && *n < 10000.0)
+                            .ok_or(())
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let mut err = |m: String| errs.push(format!("line {}: {m}", n + 1));
+            match key {
+                "desktops" | "tile_workspaces" => {
+                    match rest
+                        .split_whitespace()
+                        .map(|v| v.parse())
+                        .collect::<Result<Vec<usize>, _>>()
+                    {
+                        Ok(v) if !v.is_empty() && v.iter().all(|&n| n >= 1) => {
+                            c.tile_workspaces = Some(v)
+                        }
+                        _ => err(format!("{key}: one or more workspace numbers expected")),
+                    }
+                }
+                "workspaces" => match rest.parse::<usize>() {
+                    Ok(v) if (1..=32).contains(&v) => c.workspaces = v,
+                    _ => err("workspaces: a number from 1 to 32".into()),
+                },
+                "layout" => match LayoutKind::parse(rest) {
+                    Some(l) => c.layout = l,
+                    None => err("layout: dwindle | stack | float".into()),
+                },
+                "gap" => match nums() {
+                    Ok(v) if v.len() == 1 => c.gap = v[0],
+                    _ => err("gap: one number expected".into()),
+                },
+                "padding" => match nums() {
+                    Ok(v) if v.len() == 1 => c.padding = [v[0]; 4],
+                    Ok(v) if v.len() == 4 => c.padding = [v[0], v[1], v[2], v[3]],
+                    _ => err("padding: 1 or 4 numbers expected".into()),
+                },
+                "split_ratio" => match nums() {
+                    Ok(v) if v.len() == 1 && v[0] > 0.05 && v[0] < 0.95 => c.split_ratio = v[0],
+                    _ => err("split_ratio: number between 0.05 and 0.95".into()),
+                },
+                "float" => match parse_rule(rest) {
+                    Ok(r) => c.float_rules.push(r),
+                    Err(e) => err(e),
+                },
+                "on_space_change" | "on_workspace_change" => {
+                    c.on_workspace_change = (!rest.is_empty()).then(|| rest.to_string())
+                }
+                "mouse_modifier" => match parse_modifier(rest) {
+                    Some(m) => c.mouse_modifier = m,
+                    None => err("mouse_modifier: alt|cmd|ctrl|shift (joined with +) or off".into()),
+                },
+                "focus_follows_mouse" => match rest {
+                    "on" | "autofocus" | "true" => c.focus_follows_mouse = true,
+                    "off" | "false" => c.focus_follows_mouse = false,
+                    _ => err("focus_follows_mouse: on|off".into()),
+                },
+                "bind" => match crate::keys::parse_bind(rest) {
+                    Ok(b) => {
+                        let app = |x: &crate::keys::Bind| x.app.as_ref().map(|m| m.to_string());
+                        if c.binds.iter().any(|o| o.mods == b.mods && o.key == b.key && app(o) == app(&b)) {
+                            err(format!(
+                                "{} is already bound above; this line never fires",
+                                crate::keys::combo_name(b.mods, &b.key)
+                            ));
+                        }
+                        c.binds.push(b)
+                    }
+                    Err(e) => err(e),
+                },
+                "hide_corner" => match rest {
+                    "auto" => c.hide_corner = Corner::Auto,
+                    "left" | "bottom-left" => c.hide_corner = Corner::Left,
+                    "right" | "bottom-right" => c.hide_corner = Corner::Right,
+                    _ => err("hide_corner: auto | left | right".into()),
+                },
+                _ => err(format!("unknown setting {key:?}")),
+            }
+        }
+        (c, errs)
+    }
+}
+
+/// `app <re> [title <re>]` / `title <re>`. A regex runs to the next keyword, so it may contain spaces.
+fn parse_rule(s: &str) -> Result<Rule, String> {
+    let mut rule = Rule::default();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let (kw, after) = rest
+            .split_once(char::is_whitespace)
+            .ok_or("rule: pattern missing")?;
+        let after = after.trim_start();
+        let next = [" app ", " title "]
+            .iter()
+            .filter_map(|k| after.find(k))
+            .min()
+            .unwrap_or(after.len());
+        let pat = after[..next].trim();
+        if pat.is_empty() {
+            return Err("rule: pattern missing".into());
+        }
+        match kw {
+            "app" => rule.app = Some(Matcher::parse(pat)?),
+            "title" => rule.title = Some(Matcher::parse(pat)?),
+            _ => return Err(format!("rule: expected app/title, got {kw:?}")),
+        }
+        rest = after[next..].trim_start();
+    }
+    if rule.app.is_none() && rule.title.is_none() {
+        return Err("rule: empty".into());
+    }
+    Ok(rule)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rules() {
+        let r = parse_rule("app ^Steam$ title !^Steam$").unwrap();
+        assert!(r.matches("Steam", "Friends"));
+        assert!(!r.matches("Steam", "Steam"));
+        let r = parse_rule("title (Settings|About This Mac|Info)$").unwrap();
+        assert!(r.matches("Finder", "About This Mac"));
+        assert!(!r.matches("Finder", "Documents"));
+        assert!(parse_rule("app").is_err());
+        assert!(parse_rule("bogus x").is_err());
+    }
+
+    #[test]
+    fn comments_and_validation() {
+        let (c2, e2) = Config::parse("bind alt-h focus west # exec later\n");
+        assert!(e2.is_empty(), "{e2:?}");
+        assert_eq!(c2.binds[0].action, crate::keys::Action::Tessel("focus west".into()));
+        let (c, errs) = Config::parse(
+            "gap 12 # between windows\nfloat app ^Calc$   # calc\non_space_change echo a#b # c\ndesktops\ngap NaN\npadding -1\nlayout stack\n",
+        );
+        assert_eq!(c.gap, 12.0);
+        assert!(c.floats("Calc", "x") && !c.floats("Calculator", "x"));
+        assert_eq!(c.on_workspace_change.as_deref(), Some("echo a#b # c"));
+        assert!(c.tile_workspaces.is_none());
+        assert_eq!(c.layout, LayoutKind::Stack);
+        assert_eq!(errs.len(), 3, "{errs:?}"); // empty desktops, NaN gap, negative padding
+    }
+
+    #[test]
+    fn example_config_parses_cleanly() {
+        let (c, errs) = Config::parse(include_str!("../config/tesselrc.example"));
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(c.mouse_modifier, MOD_ALT);
+        assert!(c.floats("System Settings", "General"));
+        assert!(c.floats("Safari", "Settings") && !c.floats("Safari", "Apple"));
+        assert!(c.binds.len() >= 40);
+        let mut seen = std::collections::HashSet::new();
+        for b in &c.binds {
+            let app = b.app.as_ref().map(|m| m.to_string());
+            assert!(seen.insert((b.mods, b.key.clone(), app)), "duplicate {}", b.key);
+        }
+    }
+
+    #[test]
+    fn tile_workspaces() {
+        let (c, errs) = Config::parse("desktops 2 3\n");
+        assert!(errs.is_empty());
+        assert_eq!(c.initial_layout(1), LayoutKind::Float);
+        assert_eq!(c.initial_layout(2), LayoutKind::Dwindle);
+        assert_eq!(parse_modifier("alt+shift"), Some(MOD_ALT | MOD_SHIFT));
+        assert_eq!(parse_modifier("hyper"), None);
+    }
+}

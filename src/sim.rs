@@ -1,0 +1,1338 @@
+//! Simulated window server for testing the model: apps with minimum sizes, size
+//! increments, slow frame changes, windows that move themselves, focus that macOS hands
+//! to another window when one closes. Scenario tests and a randomized fuzz test check the
+//! promises: tiles never overlap, never leave gaps, hidden workspaces stay off screen.
+#![cfg(test)]
+use crate::config::Config;
+use crate::geom::{rect, Point, Rect};
+use crate::layout::Wid;
+use crate::model::*;
+
+#[derive(Clone, Debug)]
+pub struct SimWin {
+    pub wid: Wid,
+    pub pid: i32,
+    pub app: String,
+    pub title: String,
+    pub frame: Rect,
+    pub kind: Kind,
+    pub min: (f64, f64),
+    pub inc: Option<(f64, f64)>,
+    /// Seconds a frame change takes to land.
+    pub delay: f64,
+    pub pending: Vec<(f64, Rect, bool)>,
+    /// Moves itself back to this frame whenever moved (a hostile app).
+    pub sticky: Option<Rect>,
+    /// Ignore this many frame requests (a busy app dropping them).
+    pub drop: u32,
+}
+
+pub struct Sim {
+    pub now: f64,
+    pub model: Model,
+    pub wins: Vec<SimWin>, // front to back
+    pub monitors: Vec<Monitor>,
+    pub focused: Option<Wid>,
+    pub mouse_down: bool,
+    pub mouse: Point,
+    next_wid: Wid,
+    pub frames_sent: usize,
+    pub hooks: usize,
+    pub nothing_focused: usize,
+    /// Windows in their close animation: still listed until then (focus already moved).
+    pub dying: Vec<(Wid, f64)>,
+}
+
+pub fn mbp() -> Monitor {
+    Monitor {
+        id: 1,
+        frame: rect(0.0, 0.0, 1440.0, 932.0),
+        visible: rect(0.0, 33.0, 1440.0, 899.0),
+    }
+}
+
+impl Sim {
+    pub fn new(cfg: Config) -> Sim {
+        Sim::with_monitors(cfg, vec![mbp()])
+    }
+
+    pub fn with_monitors(cfg: Config, monitors: Vec<Monitor>) -> Sim {
+        Sim {
+            now: 1000.0,
+            model: Model::new(cfg),
+            wins: vec![],
+            monitors,
+            focused: None,
+            mouse_down: false,
+            mouse: Point { x: 700.0, y: 400.0 },
+            next_wid: 100,
+            frames_sent: 0,
+            hooks: 0,
+            nothing_focused: 0,
+            dying: vec![],
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            now: self.now,
+            monitors: self.monitors.clone(),
+            windows: self
+                .wins
+                .iter()
+                .map(|w| WinInfo {
+                    wid: w.wid,
+                    pid: w.pid,
+                    app: w.app.clone(),
+                    title: w.title.clone(),
+                    bounds: w.frame,
+                    kind: w.kind,
+                })
+                .collect(),
+            pending: vec![],
+            focused: self.focused,
+            mouse_down: self.mouse_down,
+            mouse: self.mouse,
+            native_space_changed: false,
+            in_flight: self
+                .wins
+                .iter()
+                .filter(|w| !w.pending.is_empty())
+                .map(|w| w.wid)
+                .collect(),
+        }
+    }
+
+    fn win_mut(&mut self, w: Wid) -> Option<&mut SimWin> {
+        self.wins.iter_mut().find(|x| x.wid == w)
+    }
+
+    fn raise(&mut self, w: Wid) {
+        if let Some(i) = self.wins.iter().position(|x| x.wid == w) {
+            let x = self.wins.remove(i);
+            self.wins.insert(0, x);
+        }
+    }
+
+    pub fn apply(&mut self, fx: Vec<Effect>) {
+        for e in fx {
+            match e {
+                Effect::Frame {
+                    wid, rect, resize, ..
+                } => {
+                    self.frames_sent += 1;
+                    if std::env::var("SIMDBG")
+                        .ok()
+                        .and_then(|v| v.parse::<Wid>().ok())
+                        == Some(wid)
+                    {
+                        eprintln!(
+                            "t={:.2} frame {wid} {rect:?} resize={resize} ws={:?}",
+                            self.now,
+                            self.model.wins.get(&wid).map(|w| (w.ws, w.goal))
+                        );
+                    }
+                    let now = self.now;
+                    if let Some(x) = self.win_mut(wid) {
+                        if x.drop > 0 {
+                            x.drop -= 1;
+                            continue;
+                        }
+                        let at = now + x.delay;
+                        x.pending.push((at, rect, resize));
+                    }
+                }
+                Effect::Focus { wid, .. } => {
+                    self.focused = Some(wid);
+                    self.raise(wid);
+                }
+                Effect::FocusNoRaise { wid, .. } => self.focused = Some(wid),
+                Effect::Raise { wid, .. } => self.raise(wid),
+                Effect::Close { wid, .. } => self.close(wid),
+                Effect::FocusNothing => {
+                    self.nothing_focused += 1;
+                    self.focused = None;
+                }
+                Effect::Hook(_) => self.hooks += 1,
+            }
+        }
+    }
+
+    /// Advance time, landing frame changes the way apps do (min size, increments).
+    pub fn advance(&mut self, dt: f64) {
+        self.now += dt;
+        let now = self.now;
+        for x in &mut self.wins {
+            let (due, later): (Vec<_>, Vec<_>) = x.pending.drain(..).partition(|p| p.0 <= now);
+            x.pending = later;
+            for (_, r, resize) in due {
+                let mut f = x.frame;
+                f.x = r.x;
+                f.y = r.y;
+                if resize {
+                    let mut w = r.w.max(x.min.0);
+                    let mut h = r.h.max(x.min.1);
+                    if let Some((iw, ih)) = x.inc {
+                        // snap down to the increment (but not below the minimum)
+                        w = (x.min.0 + ((w - x.min.0) / iw).floor() * iw).max(x.min.0);
+                        h = (x.min.1 + ((h - x.min.1) / ih).floor() * ih).max(x.min.1);
+                    }
+                    f.w = w;
+                    f.h = h;
+                }
+                x.frame = f;
+            }
+            if let Some(s) = x.sticky {
+                x.frame = s;
+            }
+        }
+    }
+
+    /// One model pass after `dt` seconds.
+    pub fn tick(&mut self, dt: f64) {
+        self.advance(dt);
+        let now = self.now;
+        let done: Vec<Wid> = self
+            .dying
+            .iter()
+            .filter(|d| d.1 <= now)
+            .map(|d| d.0)
+            .collect();
+        self.dying.retain(|d| d.1 > now);
+        for w in done {
+            self.wins.retain(|x| x.wid != w);
+        }
+        let s = self.snapshot();
+        let fx = self.model.reconcile(&s);
+        self.apply(fx);
+        self.debug_state();
+    }
+
+    fn debug_state(&mut self) {
+        let Some(w) = std::env::var("SIMDBG")
+            .ok()
+            .and_then(|v| v.parse::<Wid>().ok())
+        else {
+            return;
+        };
+        let st = self.model.wins.get(&w).map(|x| {
+            format!(
+                "ws {} shown {} hidden {} floating {} goal {:?} at {:?}",
+                x.ws,
+                self.model.shown.values().any(|&s| s == x.ws),
+                x.hidden,
+                x.floating,
+                x.goal.map(|g| (g.kind, g.rect.x, g.rect.y)),
+                (x.bounds.x, x.bounds.y)
+            )
+        });
+        thread_local!(static LAST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) });
+        LAST.with(|l| {
+            if l.borrow().as_ref() != st.as_ref() {
+                eprintln!("t={:.2} state {w}: {st:?}", self.now);
+                *l.borrow_mut() = st;
+            }
+        });
+    }
+
+    /// Run passes every 20 ms for `secs`.
+    pub fn run(&mut self, secs: f64) {
+        let n = (secs / 0.02).ceil() as usize;
+        for _ in 0..n {
+            self.tick(0.02);
+        }
+    }
+
+    pub fn cmd(&mut self, line: &str) -> Result<String, String> {
+        let s = self.snapshot();
+        let args: Vec<&str> = line.split_whitespace().collect();
+        let (res, fx) = self.model.command(&s, &args, None);
+        if std::env::var("SIMDBG").is_ok() {
+            eprintln!("t={:.2} cmd {line} -> {res:?}", self.now);
+        }
+        self.apply(fx);
+        self.debug_state();
+        res
+    }
+
+    pub fn open(&mut self, app: &str) -> Wid {
+        self.open_with(app, |_| {})
+    }
+
+    /// A new window: appears where the app wants it, focused and in front.
+    pub fn open_with(&mut self, app: &str, f: impl FnOnce(&mut SimWin)) -> Wid {
+        let wid = self.next_wid;
+        self.next_wid += 1;
+        let pid = app.bytes().map(|b| b as i32).sum::<i32>();
+        let mut w = SimWin {
+            wid,
+            pid,
+            app: app.into(),
+            title: format!("{app} {wid}"),
+            frame: rect(200.0, 200.0, 600.0, 400.0),
+            kind: Kind::Tile,
+            min: (0.0, 0.0),
+            inc: None,
+            delay: 0.01,
+            pending: vec![],
+            sticky: None,
+            drop: 0,
+        };
+        f(&mut w);
+        self.wins.insert(0, w);
+        self.focused = Some(wid);
+        wid
+    }
+
+    /// The window goes away; macOS focuses the app's next window (any workspace), else
+    /// the next window on screen.
+    pub fn close(&mut self, w: Wid) {
+        let Some(i) = self.wins.iter().position(|x| x.wid == w) else {
+            return;
+        };
+        let x = self.wins.remove(i);
+        if self.focused == Some(w) {
+            self.focused = self
+                .wins
+                .iter()
+                .find(|y| y.pid == x.pid)
+                .or(self.wins.first())
+                .map(|y| y.wid);
+        }
+    }
+
+    /// Like macOS: focus moves to another window at once, but the closed window stays
+    /// listed by the window server for `linger` seconds (its close animation).
+    pub fn close_animated(&mut self, w: Wid, linger: f64) {
+        let Some(x) = self.wins.iter().find(|x| x.wid == w) else {
+            return;
+        };
+        let pid = x.pid;
+        if self.focused == Some(w) {
+            self.focused = self
+                .wins
+                .iter()
+                .find(|y| y.pid == pid && y.wid != w)
+                .or(self.wins.iter().find(|y| y.wid != w))
+                .map(|y| y.wid);
+        }
+        self.dying.push((w, self.now + linger));
+    }
+
+    pub fn frame(&self, w: Wid) -> Rect {
+        self.wins.iter().find(|x| x.wid == w).unwrap().frame
+    }
+
+    pub fn area(&self) -> Rect {
+        self.model.area(self.monitors[0].id)
+    }
+
+    // ------------------------------------------------------------ invariants
+
+    /// Check the promises. `feasible`: the minimum sizes fit (else overlap is allowed).
+    pub fn check(&self, feasible: bool) {
+        let m = &self.model;
+        // every window is in exactly one workspace structure
+        for (&w, x) in &m.wins {
+            let st = &m.wss[&x.ws];
+            let n = u8::from(st.tree.contains(w)) + u8::from(st.floats.contains(&w));
+            assert_eq!(
+                n,
+                1,
+                "window {w} in {n} structures of workspace {}\n{}",
+                x.ws,
+                m.dump()
+            );
+            for (&o, ost) in &m.wss {
+                if o != x.ws {
+                    assert!(
+                        !ost.tree.contains(w) && !ost.floats.contains(&w),
+                        "window {w} also in workspace {o}"
+                    );
+                }
+            }
+        }
+        for (&mon, &ws) in &m.shown {
+            let area = m.area(mon);
+            let st = &m.wss[&ws];
+            if st.layout != crate::config::LayoutKind::Dwindle || st.zoomed.is_some() {
+                continue;
+            }
+            let tiles: Vec<(Wid, Rect)> = st
+                .tree
+                .leaves()
+                .into_iter()
+                .map(|w| (w, self.frame(w)))
+                .collect();
+            for (w, r) in &tiles {
+                let x = self.wins.iter().find(|s| s.wid == *w).unwrap();
+                let mons = &self.monitors;
+                assert!(
+                    mons.iter()
+                        .any(|mm| mm.frame.overlap_area(r) > 0.9 * r.w * r.h),
+                    "tile {w} not on screen: {r:?} min {:?}\n{}",
+                    x.min,
+                    m.dump()
+                );
+                if x.inc.is_none() {
+                    assert!(
+                        r.x >= area.x - 0.5
+                            && r.y >= area.y - 0.5
+                            && r.max_x() <= area.max_x() + 0.5
+                            && r.max_y() <= area.max_y() + 0.5
+                            || !feasible,
+                        "tile {w} {r:?} outside area {area:?}\n{}",
+                        m.dump()
+                    );
+                }
+            }
+            if feasible {
+                for (i, (a, ra)) in tiles.iter().enumerate() {
+                    for (b, rb) in &tiles[i + 1..] {
+                        assert!(
+                            ra.overlap_area(rb) < 1.0,
+                            "tiles {a} {ra:?} and {b} {rb:?} overlap\n{}\nsim: {:?}",
+                            m.dump(),
+                            self.wins
+                                .iter()
+                                .map(|w| (w.wid, w.min, w.inc, w.frame))
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                }
+                // no gaps: every point of the area is in a tile or within a gap of one
+                // (windows with size increments may fall short of their tile)
+                if tiles.iter().all(|(w, _)| {
+                    self.wins
+                        .iter()
+                        .find(|s| s.wid == *w)
+                        .unwrap()
+                        .inc
+                        .is_none()
+                }) && !tiles.is_empty()
+                {
+                    let g = m.cfg.gap + 1.0;
+                    let mut y = area.y + 2.0;
+                    while y < area.max_y() - 2.0 {
+                        let mut x = area.x + 2.0;
+                        while x < area.max_x() - 2.0 {
+                            let near = tiles.iter().any(|(_, r)| {
+                                rect(r.x - g, r.y - g, r.w + 2.0 * g, r.h + 2.0 * g)
+                                    .contains(Point { x, y })
+                            });
+                            assert!(near, "gap at {x},{y}\n{}", m.dump());
+                            x += 37.0;
+                        }
+                        y += 37.0;
+                    }
+                }
+            }
+        }
+        // windows of hidden workspaces are off screen; free windows of shown ones are on it
+        for (&w, x) in &m.wins {
+            let f = self.frame(w);
+            let vis: f64 = self
+                .monitors
+                .iter()
+                .map(|mm| f.overlap_area(&mm.frame))
+                .sum();
+            if m.shown.values().any(|&s| s == x.ws) {
+                assert!(
+                    vis > 0.5 * f.w * f.h,
+                    "window {w} of a shown workspace is off screen: {f:?}\n{}",
+                    m.dump()
+                );
+            } else {
+                assert!(
+                    vis <= 40.0 * 40.0,
+                    "window {w} of hidden workspace {} is visible: {f:?}\n{}",
+                    x.ws,
+                    m.dump()
+                );
+            }
+        }
+    }
+}
+
+fn cfg() -> Config {
+    Config::default()
+}
+
+#[test]
+fn tiles_three_windows_exactly() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("kitty");
+    s.run(0.3);
+    assert_eq!(s.frame(a), s.area());
+    let b = s.open("Safari");
+    s.run(0.3);
+    let c = s.open("Finder");
+    s.run(0.3);
+    s.check(true);
+    let area = s.area();
+    assert_eq!(s.frame(a).x, area.x);
+    assert!(s.frame(b).y < s.frame(c).y, "dwindle: c below b");
+    assert!(s.frames_sent < 12, "no churn: {} frames", s.frames_sent);
+    let sent = s.frames_sent;
+    s.run(2.0);
+    assert_eq!(s.frames_sent, sent, "idle passes send nothing");
+}
+
+#[test]
+fn close_leaves_no_gap() {
+    let mut s = Sim::new(cfg());
+    let ids: Vec<Wid> = (0..4)
+        .map(|i| {
+            let w = s.open(&format!("app{i}"));
+            s.run(0.2);
+            w
+        })
+        .collect();
+    s.close(ids[1]);
+    s.run(0.3);
+    s.check(true);
+    s.close(ids[3]);
+    s.close(ids[0]);
+    s.run(0.3);
+    assert_eq!(s.frame(ids[2]), s.area());
+}
+
+#[test]
+fn minimum_size_never_overlaps() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("kitty");
+    s.run(0.2);
+    // an app that can't be narrower than 900 px
+    let b = s.open_with("Electron", |w| w.min = (900.0, 300.0));
+    s.run(0.6);
+    s.check(true);
+    assert!(s.frame(b).w >= 900.0);
+    assert!(
+        s.frame(a).max_x() + s.model.cfg.gap <= s.frame(b).x + 0.5,
+        "{:?} {:?}",
+        s.frame(a),
+        s.frame(b)
+    );
+    let c = s.open_with("Slack", |w| w.min = (300.0, 500.0));
+    s.run(0.8);
+    s.check(true);
+    let _ = c;
+    // and it settles: nothing more to send
+    let sent = s.frames_sent;
+    s.run(2.0);
+    assert_eq!(s.frames_sent, sent);
+}
+
+#[test]
+fn size_increments_are_accepted_not_fought() {
+    let mut s = Sim::new(cfg());
+    let _a = s.open_with("Terminal", |w| w.inc = Some((7.0, 15.0)));
+    s.run(0.2);
+    let _b = s.open_with("Terminal", |w| w.inc = Some((7.0, 15.0)));
+    s.run(0.5);
+    let sent = s.frames_sent;
+    s.run(3.0);
+    assert_eq!(s.frames_sent, sent, "no fighting with snapped sizes");
+    s.check(true);
+}
+
+#[test]
+fn slow_app_frames_land_eventually() {
+    let mut s = Sim::new(cfg());
+    let a = s.open_with("Unreal", |w| w.delay = 0.4);
+    let b = s.open_with("Unreal", |w| w.delay = 0.4);
+    s.run(1.5);
+    s.check(true);
+    assert!(s.frame(a).w < s.area().w && s.frame(b).w < s.area().w);
+}
+
+#[test]
+fn slow_or_dropped_frames_never_teach_a_false_minimum() {
+    // a slow app: frames take 300 ms to land (longer than SETTLE)
+    let mut s = Sim::new(cfg());
+    let a = s.open_with("Slow", |w| w.delay = 0.3);
+    s.run(1.0);
+    let b = s.open_with("Slow", |w| w.delay = 0.3);
+    s.run(1.0);
+    let c = s.open_with("Slow", |w| w.delay = 0.3); // b shrinks at the same origin
+    s.run(1.5);
+    for w in [a, b, c] {
+        assert_eq!(
+            s.model.wins[&w].min,
+            (0.0, 0.0),
+            "false minimum on {w}\n{}",
+            s.model.dump()
+        );
+    }
+    s.check(true);
+    // an app that drops the next frame request (busy): no minimum either, and it lands
+    let mut s = Sim::new(cfg());
+    let a = s.open("App");
+    s.run(0.3);
+    s.win_mut(a).unwrap().drop = 1;
+    let _b = s.open("Other"); // a must shrink at the same origin; first request dropped
+    s.run(1.0);
+    assert_eq!(s.model.wins[&a].min, (0.0, 0.0), "{}", s.model.dump());
+    s.check(true);
+}
+
+#[test]
+fn hostile_window_is_left_alone_after_a_few_tries() {
+    let mut s = Sim::new(cfg());
+    let _a = s.open("kitty");
+    let b = s.open_with("Weird", |w| w.sticky = Some(rect(50.0, 60.0, 300.0, 300.0)));
+    s.run(0.5);
+    let sent = s.frames_sent;
+    s.run(5.0);
+    let fights = s.frames_sent - sent;
+    assert!(fights <= RETRY_BUDGET as usize * 2, "fought {fights} times");
+    let _ = b;
+}
+
+#[test]
+fn workspaces_hide_and_restore_exactly() {
+    let mut c = cfg();
+    c.on_workspace_change = Some("true".into());
+    let mut s = Sim::new(c);
+    let a = s.open("kitty");
+    s.run(0.2);
+    let b = s.open("Safari");
+    s.run(0.3);
+    let fa = s.frame(a);
+    let fb = s.frame(b);
+    s.cmd("workspace 2").unwrap();
+    s.run(0.3);
+    s.check(true);
+    assert_eq!(s.nothing_focused, 1, "empty workspace: focus taken away");
+    assert_eq!(s.model.focused(), None);
+    let c = s.open("Finder");
+    s.run(0.3);
+    assert_eq!(s.frame(c), s.area());
+    assert_eq!(s.model.wins[&c].ws, 2);
+    s.cmd("workspace 1").unwrap();
+    s.run(0.3);
+    s.check(true);
+    assert_eq!(s.frame(a), fa);
+    assert_eq!(s.frame(b), fb);
+    assert_eq!(s.focused, Some(b), "last focused window of workspace 1");
+    assert!(s.hooks >= 2);
+    s.cmd("workspace back").unwrap();
+    s.run(0.3);
+    assert_eq!(s.model.active_ws(), 2);
+    assert_eq!(s.focused, Some(c));
+}
+
+#[test]
+fn send_is_silent_and_follow_follows() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("kitty");
+    s.run(0.2);
+    let b = s.open("Safari");
+    s.run(0.3);
+    s.cmd("send 3").unwrap();
+    s.run(0.3);
+    s.check(true);
+    assert_eq!(s.model.active_ws(), 1);
+    assert_eq!(s.model.wins[&b].ws, 3);
+    assert_eq!(s.frame(a), s.area(), "a fills the gap b left");
+    assert_eq!(s.focused, Some(a));
+    s.cmd("send 3 --follow").unwrap();
+    s.run(0.3);
+    s.check(true);
+    assert_eq!(s.model.active_ws(), 3);
+    assert_eq!(s.focused, Some(a));
+    assert_eq!(s.model.wss[&3].tree.len(), 2);
+}
+
+#[test]
+fn cmd_tab_to_hidden_window_follows_it() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("kitty");
+    s.run(0.2);
+    s.cmd("workspace 2").unwrap();
+    s.run(0.2);
+    let _b = s.open("Safari");
+    s.run(1.0);
+    // the user cmd+tabs to kitty, whose window is on workspace 1 (followed after
+    // FOLLOW_DELAY, in case the focused window was closing)
+    s.focused = Some(a);
+    s.run(0.5);
+    assert_eq!(s.model.active_ws(), 1);
+    s.check(true);
+}
+
+#[test]
+fn closing_a_window_does_not_jump_workspaces() {
+    let mut s = Sim::new(cfg());
+    let _a = s.open("kitty"); // workspace 1
+    s.run(0.2);
+    s.cmd("workspace 2").unwrap();
+    s.run(0.2);
+    let b = s.open("kitty"); // same app, workspace 2
+    s.run(0.2);
+    let c = s.open("Safari");
+    s.run(0.2);
+    s.cmd("focus west").unwrap();
+    s.run(0.2);
+    assert_eq!(s.focused, Some(b));
+    // closing b: macOS focuses kitty's other window, on workspace 1
+    s.close(b);
+    s.run(0.5);
+    assert_eq!(s.model.active_ws(), 2, "stayed on workspace 2");
+    assert_eq!(s.focused, Some(c), "focus went to the next window here");
+    s.check(true);
+}
+
+#[test]
+fn animated_close_does_not_jump_workspaces() {
+    for linger in [0.05, 0.15, 0.25] {
+        // same app's other window on a hidden workspace gets focus while b animates out
+        let mut s = Sim::new(cfg());
+        let a = s.open("kitty"); // workspace 1
+        s.run(0.2);
+        s.cmd("workspace 2").unwrap();
+        s.run(0.2);
+        let b = s.open("kitty");
+        s.run(0.2);
+        let c = s.open("Safari");
+        s.run(0.2);
+        s.cmd("focus west").unwrap();
+        s.run(1.5); // well past tessel's own focus changes
+        assert_eq!(s.focused, Some(b));
+        s.close_animated(b, linger);
+        assert_eq!(s.focused, Some(a), "macOS focused the app's other window");
+        s.run(1.0);
+        assert_eq!(
+            s.model.active_ws(),
+            2,
+            "stayed on workspace 2 (linger {linger})"
+        );
+        assert_eq!(
+            s.focused,
+            Some(c),
+            "next window here focused (linger {linger})"
+        );
+        s.check(true);
+
+        // the last window of a workspace closes: macOS activates another app's window,
+        // which is on a hidden workspace; stay on the (now empty) workspace
+        let mut s = Sim::new(cfg());
+        let _a = s.open("kitty");
+        s.run(0.2);
+        s.cmd("workspace 3").unwrap();
+        s.run(0.2);
+        let t = s.open("TextEdit");
+        s.run(1.5);
+        s.close_animated(t, linger);
+        s.run(1.0);
+        assert_eq!(
+            s.model.active_ws(),
+            3,
+            "stayed on the empty workspace (linger {linger})"
+        );
+        s.check(true);
+    }
+}
+
+#[test]
+fn close_button_on_unfocused_window_does_not_jump() {
+    // workspace 2: kitty b (tiled) and a focused Calculator c. Closing b through its close
+    // button activates kitty: a moment with nothing focused, then kitty's window a on
+    // workspace 1, then b goes away.
+    for (gap, linger) in [(0.0, 0.05), (0.05, 0.2), (0.15, 0.4)] {
+        let mut s = Sim::new(cfg());
+        let a = s.open("kitty");
+        s.run(0.2);
+        s.cmd("workspace 2").unwrap();
+        s.run(0.2);
+        let b = s.open("kitty");
+        s.run(0.2);
+        let c = s.open_with("Calculator", |w| w.kind = Kind::Fixed);
+        s.run(1.5);
+        assert_eq!(s.focused, Some(c));
+        let snap = s.snapshot();
+        let (res, fx) = s.model.command(&snap, &["close"], Some(b));
+        assert!(res.is_ok());
+        // the close lands as macOS does it, not instantly
+        let fx: Vec<Effect> = fx
+            .into_iter()
+            .filter(|e| !matches!(e, Effect::Close { .. }))
+            .collect();
+        s.apply(fx);
+        s.run(1.0); // the app takes its time
+        s.focused = None;
+        s.run(gap);
+        s.focused = Some(a);
+        s.close_animated(b, linger);
+        s.run(1.5);
+        assert_eq!(
+            s.model.active_ws(),
+            2,
+            "stayed (gap {gap}, linger {linger})"
+        );
+        s.check(true);
+    }
+}
+
+#[test]
+fn cmd_tab_follows_even_with_a_focused_window_here() {
+    // the delay before following must not stop a real cmd+tab
+    let mut s = Sim::new(cfg());
+    let a = s.open("kitty");
+    s.run(0.2);
+    s.cmd("workspace 2").unwrap();
+    s.run(0.2);
+    let _b = s.open("Safari");
+    s.run(1.0);
+    s.focused = Some(a);
+    s.run(0.6);
+    assert_eq!(s.model.active_ws(), 1, "followed to kitty's workspace");
+    assert_eq!(s.focused, Some(a));
+    s.check(true);
+}
+
+#[test]
+fn focus_and_swap_directions() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    s.run(0.2);
+    let b = s.open("b");
+    s.run(0.2);
+    let c = s.open("c"); // a | (b / c)
+    s.run(0.3);
+    s.cmd("focus west").unwrap();
+    s.run(0.1);
+    assert_eq!(s.focused, Some(a));
+    s.cmd("focus east").unwrap();
+    s.run(0.1);
+    assert!(s.focused == Some(b) || s.focused == Some(c));
+    s.focused = Some(c);
+    s.run(0.05);
+    s.cmd("focus north").unwrap();
+    s.run(0.1);
+    assert_eq!(s.focused, Some(b));
+    assert!(s.cmd("focus north").is_err());
+    let fa = s.frame(a);
+    s.cmd("swap west").unwrap();
+    s.run(0.3);
+    assert_eq!(s.frame(b), fa);
+    s.check(true);
+}
+
+#[test]
+fn resize_float_zoom_split_rotate_balance() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    s.run(0.2);
+    let b = s.open("b");
+    s.run(0.3);
+    let w0 = s.frame(b).w;
+    s.cmd("resize west 100").unwrap();
+    s.run(0.3);
+    assert_eq!(s.frame(b).w, w0 + 100.0);
+    s.check(true);
+    s.cmd("balance").unwrap();
+    s.run(0.3);
+    assert_eq!(s.frame(b).w, w0);
+    s.cmd("split").unwrap();
+    s.run(0.3);
+    assert!(s.frame(b).y > s.frame(a).y);
+    s.check(true);
+    s.cmd("rotate").unwrap();
+    s.run(0.3);
+    s.check(true);
+    s.cmd("zoom").unwrap();
+    s.run(0.3);
+    assert_eq!(s.frame(b), s.area());
+    s.cmd("zoom").unwrap();
+    s.run(0.3);
+    s.check(true);
+    s.cmd("float").unwrap();
+    s.run(0.3);
+    assert_eq!(s.frame(a), s.area(), "a alone tiles");
+    let fb = s.frame(b);
+    assert!(
+        fb.w < s.area().w && fb.x > s.area().x,
+        "b floats centred: {fb:?}"
+    );
+    // a floating window stays where the user puts it
+    s.win_mut(b).unwrap().frame = rect(100.0, 100.0, 500.0, 300.0);
+    s.run(1.0);
+    assert_eq!(s.frame(b), rect(100.0, 100.0, 500.0, 300.0));
+    // hidden and shown again: back to the same place
+    s.cmd("workspace 2").unwrap();
+    s.run(0.3);
+    s.check(true);
+    s.cmd("workspace 1").unwrap();
+    s.run(0.3);
+    assert_eq!(s.frame(b), rect(100.0, 100.0, 500.0, 300.0));
+    s.focused = Some(b);
+    s.run(0.05);
+    s.cmd("float").unwrap();
+    s.run(0.3);
+    s.check(true);
+    assert_eq!(s.model.wss[&1].tree.len(), 2);
+}
+
+#[test]
+fn fixed_size_windows_never_tile() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("kitty");
+    s.run(0.3);
+    let c = s.open_with("Calculator", |w| w.kind = Kind::Fixed);
+    s.run(0.5);
+    assert!(s.model.wins[&c].floating);
+    assert_eq!(s.model.wss[&1].tree.leaves(), vec![a]);
+    let snap = s.snapshot();
+    let (res, _) = s.model.command(&snap, &["float"], Some(c));
+    assert!(res.is_err(), "refused to tile a fixed-size window");
+    s.run(0.5);
+    assert!(s.model.wins[&c].floating);
+    assert_eq!(s.frame(a), s.area());
+    s.check(true);
+}
+
+#[test]
+fn directional_focus_prefers_tiles() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("kitty");
+    s.run(0.2);
+    let b = s.open("TextEdit"); // a | b
+    s.run(0.3);
+    // a small floating window just east of a's centre, nearer than b's
+    let c = s.open_with("Calculator", |w| {
+        w.kind = Kind::Fixed;
+        w.frame = rect(500.0, 300.0, 230.0, 400.0);
+    });
+    s.run(0.5);
+    s.cmd(&format!("show {a}")).unwrap();
+    s.run(0.3);
+    s.cmd("focus east").unwrap();
+    s.run(0.2);
+    assert_eq!(
+        s.focused,
+        Some(b),
+        "east of a tile: the tile, not the floating window"
+    );
+    // from the floating window, directions consider every window
+    s.cmd(&format!("show {c}")).unwrap();
+    s.run(0.3);
+    assert!(s.cmd("focus west").is_ok());
+    s.check(true);
+}
+
+#[test]
+fn float_rules_and_dialogs() {
+    let mut c = cfg();
+    let (parsed, _) = Config::parse("float app ^Calculator$\n");
+    c.float_rules = parsed.float_rules;
+    let mut s = Sim::new(c);
+    let a = s.open("kitty");
+    s.run(0.2);
+    let calc = s.open("Calculator");
+    let dlg = s.open_with("Safari", |w| w.kind = Kind::Float);
+    s.run(0.3);
+    assert_eq!(s.frame(a), s.area());
+    assert_eq!(s.frame(calc), rect(200.0, 200.0, 600.0, 400.0));
+    assert!(s.model.wins[&dlg].floating);
+    s.check(true);
+}
+
+#[test]
+fn layouts_stack_and_float_toggle() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    s.run(0.2);
+    let b = s.open("b");
+    s.run(0.3);
+    s.cmd("layout toggle-stack").unwrap();
+    s.run(0.3);
+    assert_eq!(s.frame(a), s.area());
+    assert_eq!(s.frame(b), s.area());
+    s.cmd("focus east").unwrap();
+    s.run(0.1);
+    assert_eq!(s.focused, Some(a), "stack: east cycles (wraps)");
+    s.cmd("layout toggle-stack").unwrap();
+    s.run(0.3);
+    s.check(true);
+    let fa = s.frame(a);
+    s.cmd("layout toggle-float").unwrap();
+    s.run(0.3);
+    assert_eq!(
+        s.frame(a),
+        fa,
+        "turning tiling off leaves windows where they are"
+    );
+    s.win_mut(a).unwrap().frame = rect(10.0, 50.0, 300.0, 300.0);
+    s.run(0.5);
+    assert_eq!(
+        s.frame(a),
+        rect(10.0, 50.0, 300.0, 300.0),
+        "not tiled while off"
+    );
+    s.cmd("layout toggle-float").unwrap();
+    s.run(0.3);
+    s.check(true);
+}
+
+#[test]
+fn drag_swaps_and_edge_resizes() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    s.run(0.2);
+    let b = s.open("b");
+    s.run(0.3);
+    let (fa, fb) = (s.frame(a), s.frame(b));
+    // drag a by its title bar onto b
+    s.mouse_down = true;
+    s.run(0.1);
+    s.win_mut(a).unwrap().frame = rect(fb.x + 50.0, fb.y + 20.0, fa.w, fa.h);
+    s.mouse = Point {
+        x: fb.x + 200.0,
+        y: fb.y + 200.0,
+    };
+    s.run(0.3);
+    s.mouse_down = false;
+    s.run(0.3);
+    assert_eq!(s.frame(a), fb);
+    assert_eq!(s.frame(b), fa);
+    // drag the shared edge: b (now left) grows by 120
+    s.mouse_down = true;
+    s.run(0.1);
+    let f = s.frame(b);
+    s.win_mut(b).unwrap().frame = rect(f.x, f.y, f.w + 120.0, f.h);
+    s.run(0.2);
+    s.mouse_down = false;
+    s.run(0.3);
+    assert!(
+        (s.frame(b).w - (f.w + 120.0)).abs() <= 1.0,
+        "{:?}",
+        s.frame(b)
+    );
+    s.check(true);
+    // a drag dropped on empty space snaps back
+    s.mouse_down = true;
+    s.run(0.1);
+    let before = s.frame(a);
+    s.win_mut(a).unwrap().frame = rect(before.x - 30.0, before.y + 40.0, before.w, before.h);
+    s.mouse = Point {
+        x: before.x - 20.0 + 5.0,
+        y: 5.0,
+    };
+    s.run(0.1);
+    s.mouse_down = false;
+    s.run(0.3);
+    assert_eq!(s.frame(a), before);
+}
+
+#[test]
+fn restart_restores_workspaces_and_layout() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    s.run(0.2);
+    let b = s.open("b");
+    s.run(0.2);
+    s.cmd("resize east 150").unwrap();
+    s.run(0.3);
+    let c = s.open("c");
+    s.run(0.2);
+    s.cmd("send 2").unwrap();
+    s.run(0.3);
+    let frames: Vec<Rect> = [a, b, c].iter().map(|&w| s.frame(w)).collect();
+    let saved = s.model.serialize();
+    // new daemon
+    let mut m = Model::new(cfg());
+    m.load(&saved);
+    s.model = m;
+    let sent = s.frames_sent;
+    s.run(1.0);
+    assert_eq!(s.frames_sent, sent, "nothing moves after a restart");
+    assert_eq!(
+        [a, b, c].iter().map(|&w| s.frame(w)).collect::<Vec<_>>(),
+        frames
+    );
+    assert_eq!(s.model.wins[&c].ws, 2);
+    s.check(true);
+    // and garbage doesn't crash it
+    let mut m = Model::new(cfg());
+    m.load("ws x y\nwin 1\nshown 1 0\nws 3 dwindle - - (v a 0.5 1 1)\nactive zz\n");
+    s.model = m;
+    s.run(0.5);
+    s.check(true);
+}
+
+#[test]
+fn windows_left_in_a_corner_are_rescued() {
+    let mut s = Sim::new(cfg());
+    let p = s.open_with("Float", |w| {
+        w.kind = Kind::Float;
+        w.frame = rect(1439.0, 931.0, 400.0, 300.0);
+    });
+    let t = s.open_with("Tile", |w| w.frame = rect(1439.0, 931.0, 400.0, 300.0));
+    s.run(0.5);
+    s.check(true);
+    let _ = (p, t);
+    // exit: nothing left hidden
+    s.cmd("send 4").unwrap_or_default();
+    s.run(0.3);
+    let fx = s.model.unhide_all();
+    s.apply(fx);
+    s.advance(0.1);
+    for x in &s.wins {
+        let vis = s.monitors[0].frame.overlap_area(&x.frame);
+        assert!(vis > 0.5 * x.frame.w * x.frame.h, "{:?}", x.frame);
+    }
+}
+
+#[test]
+fn two_monitors() {
+    let ext = Monitor {
+        id: 2,
+        frame: rect(1440.0, -200.0, 2560.0, 1440.0),
+        visible: rect(1440.0, -175.0, 2560.0, 1415.0),
+    };
+    let mut s = Sim::with_monitors(cfg(), vec![mbp(), ext.clone()]);
+    let a = s.open("a");
+    s.run(0.3);
+    assert_eq!(s.model.shown.len(), 2);
+    let b = s.open_with("b", |w| w.frame = rect(2000.0, 200.0, 600.0, 400.0));
+    s.run(0.3);
+    // b was opened while a (display 1) was active: it joins the active workspace
+    assert_eq!(s.model.wins[&b].ws, s.model.wins[&a].ws);
+    s.cmd("swap east").unwrap(); // b is the right tile: over to display 2
+    s.run(0.3);
+    s.check(true);
+    assert_eq!(s.model.wins[&b].ws, 2);
+    assert_eq!(s.frame(b), s.model.area(2));
+    assert_eq!(s.frame(a), s.model.area(1));
+    s.cmd("focus west").unwrap();
+    s.run(0.1);
+    assert_eq!(s.focused, Some(a));
+    // windows hide on the corner away from the other display (left on display 1)
+    s.cmd("workspace 3").unwrap();
+    s.run(0.3);
+    s.check(true);
+    assert!(s.frame(a).max_x() <= 1.5, "{:?}", s.frame(a));
+    // workspace 2 is on the other display: going there focuses it, nothing moves
+    s.cmd("workspace 2").unwrap();
+    s.run(0.3);
+    assert_eq!(s.focused, Some(b));
+    assert_eq!(s.model.shown[&1], 3);
+    // unplug the external display: workspace 2 is now hidden, its window parked
+    s.monitors.truncate(1);
+    s.run(0.3);
+    s.check(true);
+    s.cmd("workspace 2").unwrap();
+    s.run(0.3);
+    assert_eq!(s.frame(b), s.area());
+    s.check(true);
+}
+
+#[test]
+fn focus_follows_mouse() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    s.run(0.2);
+    let b = s.open("b");
+    s.run(0.3);
+    let snap = s.snapshot();
+    let fx = s.model.pointer_over(&snap, Some(a));
+    assert!(fx
+        .iter()
+        .any(|e| matches!(e, Effect::FocusNoRaise { wid, .. } if *wid == a)));
+    s.apply(fx);
+    let snap = s.snapshot();
+    let fx = s.model.pointer_over(&snap, Some(a));
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::FocusNoRaise { .. })),
+        "no repeat"
+    );
+    let _ = b;
+}
+
+#[test]
+fn title_rule_catches_a_late_title() {
+    let mut c = cfg();
+    c.float_rules = Config::parse("float title Preferences$\n").0.float_rules;
+    let mut s = Sim::new(c);
+    let a = s.open("kitty");
+    s.run(0.2);
+    let p = s.open("App");
+    s.run(0.2);
+    assert!(!s.model.wins[&p].floating);
+    s.win_mut(p).unwrap().title = "App Preferences".into();
+    s.run(0.3);
+    assert!(s.model.wins[&p].floating);
+    assert_eq!(s.frame(a), s.area());
+    s.check(true);
+}
+
+/// Small deterministic PRNG (no dependencies).
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+#[test]
+fn fuzz_random_sessions() {
+    // FUZZ_FROM: start at this seed (to replay a failure)
+    let from: u64 = std::env::var("FUZZ_FROM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    for seed in from..=std::env::var("FUZZ_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300u64)
+    {
+        let mut r = Rng(seed * 0x9E37_79B9_7F4A_7C15);
+        let two = seed % 4 == 0;
+        let mons = if two {
+            vec![
+                mbp(),
+                Monitor {
+                    id: 2,
+                    frame: rect(-1920.0, 0.0, 1920.0, 1080.0),
+                    visible: rect(-1920.0, 25.0, 1920.0, 1055.0),
+                },
+            ]
+        } else {
+            vec![mbp()]
+        };
+        let mut s = Sim::with_monitors(cfg(), mons);
+        let mut feasible = true;
+        let mut log = vec![];
+        for _step in 0..std::env::var("FUZZ_STEPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60)
+        {
+            let op = r.below(16);
+            log.push(op);
+            match op {
+                0..=3 => {
+                    if s.wins.len() < 9 {
+                        let min = if r.below(5) == 0 {
+                            (200.0 + r.below(300) as f64, 150.0 + r.below(200) as f64)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let inc = (r.below(8) == 0).then_some((7.0, 15.0));
+                        let delay = [0.005, 0.03, 0.2][r.below(3) as usize];
+                        let kind = match r.below(12) {
+                            0 => Kind::Float,
+                            1 => Kind::Fixed,
+                            _ => Kind::Tile,
+                        };
+                        let app = format!("app{}", r.below(4));
+                        if min.0 > 0.0 {
+                            feasible = false; // re-checked below via settle
+                        }
+                        s.open_with(&app, |w| {
+                            w.min = min;
+                            w.inc = inc;
+                            w.delay = delay;
+                            w.kind = kind;
+                        });
+                    }
+                }
+                4 | 5 => {
+                    if !s.wins.is_empty() {
+                        let i = r.below(s.wins.len() as u64) as usize;
+                        let w = s.wins[i].wid;
+                        if r.below(2) == 0 {
+                            s.close(w);
+                        } else if !s.dying.iter().any(|d| d.0 == w) {
+                            s.close_animated(w, 0.05 * (1 + r.below(6)) as f64);
+                        }
+                    }
+                }
+                6 => {
+                    let _ = s.cmd(&format!("workspace {}", 1 + r.below(4)));
+                }
+                7 => {
+                    let _ = s.cmd(&format!("send {}", 1 + r.below(4)));
+                }
+                8 => {
+                    let d = ["west", "east", "north", "south"][r.below(4) as usize];
+                    let _ = s.cmd(&format!("focus {d}"));
+                }
+                9 => {
+                    let d = ["west", "east", "north", "south"][r.below(4) as usize];
+                    let _ = s.cmd(&format!("swap {d}"));
+                }
+                10 => {
+                    let d = ["west", "east", "north", "south"][r.below(4) as usize];
+                    let _ = s.cmd(&format!("resize {d} {}", r.below(300) as i64 - 100));
+                }
+                11 => {
+                    let c = ["float", "split", "rotate", "balance", "mirror"][r.below(5) as usize];
+                    let _ = s.cmd(c);
+                }
+                12 => {
+                    // the user cmd+tabs to some window
+                    if !s.wins.is_empty() {
+                        let i = r.below(s.wins.len() as u64) as usize;
+                        s.focused = Some(s.wins[i].wid);
+                    }
+                }
+                13 => {
+                    let _ = s.cmd(&format!("send {} --follow", 1 + r.below(4)));
+                }
+                14 => {
+                    let _ = s.cmd(
+                        [
+                            "layout toggle-stack",
+                            "layout toggle-float",
+                            "zoom",
+                            "workspace back",
+                        ][r.below(4) as usize],
+                    );
+                }
+                _ => s.run(0.01 * r.below(10) as f64),
+            }
+            s.run(0.02 * r.below(4) as f64);
+        }
+        // leave everything in a checkable state and let it settle
+        for st in s.model.wss.values_mut() {
+            st.zoomed = None;
+            st.layout = crate::config::LayoutKind::Dwindle;
+        }
+        for w in s.model.wins.values_mut() {
+            w.sent = None;
+        }
+        s.run(2.0);
+        // minimum sizes that don't fit can't avoid overlap; check whether they fit
+        let ok = feasible || {
+            s.model.shown.iter().all(|(&m, &ws)| {
+                let area = s.model.area(m);
+                let tiles = s.model.wss[&ws].tree.leaves();
+                let sum_w: f64 = tiles.iter().map(|w| s.model.wins[w].min.0).sum();
+                let sum_h: f64 = tiles.iter().map(|w| s.model.wins[w].min.1).sum();
+                sum_w + 20.0 * tiles.len() as f64 <= area.w * 0.5
+                    && sum_h + 20.0 * tiles.len() as f64 <= area.h * 0.5
+            })
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.check(ok)));
+        if res.is_err() {
+            panic!("seed {seed} failed after ops {log:?}");
+        }
+        // settled: nothing more to do
+        let sent = s.frames_sent;
+        s.run(3.0);
+        let extra = s.frames_sent - sent;
+        assert!(
+            extra <= 2 * RETRY_BUDGET as usize,
+            "seed {seed}: still sending frames ({extra})\n{}",
+            s.model.dump()
+        );
+    }
+}

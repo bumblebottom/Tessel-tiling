@@ -1,0 +1,19 @@
+[package]
+name = "tessel"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/bumblebottom/tessel"
+description = "A tiling window manager for macOS with Hyprland-style dwindle layout and virtual workspaces"
+
+[dependencies]
+regex-lite = "0.1"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
