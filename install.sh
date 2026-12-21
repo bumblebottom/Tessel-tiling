@@ -51,3 +51,4 @@ if [ ! -f ~/.config/tessel/tesselrc ]; then
   echo "wrote ~/.config/tessel/tesselrc (from config/tesselrc.example)"
 fi
 echo "installed. Logs: /tmp/tessel.log"
+echo "New to tessel? Once it's allowed in Accessibility, run: tessel tour"

@@ -52,6 +52,10 @@ skhd and keeps them from starting at login; your configs are left alone.
 Finally, move all your windows onto one macOS desktop (Mission Control): tessel's
 workspaces replace macOS desktops.
 
+**Take the tour:** `tessel tour` walks you through every feature in about five minutes.
+It shows your own shortcuts, waits until you've tried each one, and lets you skip any
+step with Enter.
+
 ### Why a launcher app?
 
 macOS grants Accessibility to an app, identified by its signature. `Tessel.app` is a
@@ -92,6 +96,7 @@ tessel send <n> [--follow]         # silent by default
 tessel layout <dwindle|stack|float|toggle-float|toggle-stack>
 tessel balance | rotate | mirror [x|y]
 tessel show <window id>            # go to that window's workspace and focus it
+tessel tour                        # interactive walk-through of every feature
 tessel reload | query | workspaces | keys | debug <id>
 tessel bind <combo> … | unbind <combo>   # change shortcuts until the next reload
 tessel --window <id> <cmd>         # act on a window other than the focused one
@@ -221,6 +226,7 @@ using the Mac.
 | `src/keys.rs` | keyboard shortcuts: `bind` parsing, key tap thread, actions |
 | `src/shim.m` | AppKit run loop, workspace and screen notifications |
 | `src/config.rs` | config parser |
+| `src/tour.rs` | `tessel tour`, the interactive walk-through |
 | `src/main.rs` | daemon wiring, IPC socket, signals, client |
 | `src/sim.rs` | simulated window server for tests |
 

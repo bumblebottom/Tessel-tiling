@@ -12,6 +12,7 @@ mod mouse;
 mod platform;
 mod sim;
 mod sky;
+mod tour;
 
 use ffi::*;
 use std::cell::RefCell;
@@ -181,6 +182,13 @@ impl Daemon {
                 };
             }
             Some("keys") => return Ok(keys::listing()),
+            // for `tessel tour`: how many modifier-drags have started
+            Some("counters") => {
+                return Ok(format!(
+                    "grabs {}\n",
+                    mouse::GRABS.load(std::sync::atomic::Ordering::Relaxed)
+                ))
+            }
             // runtime bindings (like `hyprctl keyword bind`); the config wins on reload
             Some("bind") => {
                 let rest = line.trim_start().strip_prefix("bind").unwrap_or("").trim();
@@ -585,26 +593,33 @@ fn daemon() {
     unsafe { tessel_app_run() };
 }
 
-fn client(args: &[String]) -> i32 {
-    let mut s = match UnixStream::connect(socket_path()) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("tessel: daemon not running ({e})");
-            return 2;
-        }
-    };
-    let _ = writeln!(s, "{}", args.join(" "));
+/// One request to the daemon: Ok(reply) or Err(message). None: the daemon isn't running.
+pub fn request(line: &str) -> Option<Result<String, String>> {
+    let mut s = UnixStream::connect(socket_path()).ok()?;
+    let _ = writeln!(s, "{line}");
     let mut out = String::new();
     let _ = std::io::Read::read_to_string(&mut s, &mut out);
     let (status, body) = out.split_once('\n').unwrap_or((out.as_str(), ""));
-    if !body.is_empty() {
-        if status == "ok" {
+    Some(if status == "ok" { Ok(body.to_string()) } else { Err(body.to_string()) })
+}
+
+fn client(args: &[String]) -> i32 {
+    match request(&args.join(" ")) {
+        None => {
+            eprintln!("tessel: daemon not running (start it with ./install.sh, or see /tmp/tessel.log)");
+            2
+        }
+        Some(Ok(body)) => {
             print!("{body}");
-        } else {
-            eprintln!("tessel: {body}");
+            0
+        }
+        Some(Err(body)) => {
+            if !body.is_empty() {
+                eprintln!("tessel: {body}");
+            }
+            1
         }
     }
-    i32::from(status != "ok")
 }
 
 const HELP: &str = "\
@@ -635,6 +650,9 @@ daemon:
   unbind <combo>                  remove a combo's shortcuts until the next reload
   debug <window id>
 
+getting started:
+  tour                            interactive walk-through of every feature
+
 local (no daemon needed):
   daemon                          run the window manager
   rescue                          bring windows left in a hiding corner back on screen
@@ -663,6 +681,7 @@ fn main() {
             println!("{}", if ok { "granted" } else { "denied" });
             std::process::exit(if ok { 0 } else { 1 });
         }
+        Some("tour") => tour::run(),
         Some("--version") => println!("tessel {}", env!("CARGO_PKG_VERSION")),
         None | Some("-h") | Some("--help") | Some("help") => println!("{HELP}"),
         _ => std::process::exit(client(&args)),
