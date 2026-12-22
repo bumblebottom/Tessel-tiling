@@ -119,7 +119,7 @@ tessel layout <dwindle|stack|float|toggle-float|toggle-stack>
 tessel balance | rotate | mirror [x|y]
 tessel show <window id>            # go to that window's workspace and focus it
 tessel tour                        # interactive walk-through of every feature
-tessel reload | query [--json] | workspaces | keys | debug <id>
+tessel reload | query [--json] | workspaces | keys | perf | debug <id>
 tessel bind <combo> … | unbind <combo>   # change shortcuts until the next reload
 tessel --window <id> <cmd>         # act on a window other than the focused one
 tessel rescue                      # no daemon needed: bring parked windows back on screen
@@ -235,6 +235,8 @@ values to `animations-restore.sh` first), which makes tiling feel snappier.
 - Logs: `/tmp/tessel.log`. Saved state: `~/.cache/tessel/state-v2`.
 - `tessel query` shows workspaces, trees and windows; `tessel debug <id>` explains one
   window.
+- Slow to react? `tessel perf` times your last 40 actions: from the key press until
+  each app applied the move, and how much of that was the app.
 - Windows stuck off screen: `tessel rescue`.
 - Permission: `open -n /Applications/Tessel.app --args permission` asks for
   Accessibility without managing any windows.

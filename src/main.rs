@@ -914,6 +914,7 @@ daemon:
   query [--json]                  workspaces, trees, windows (--json: for scripts)
   workspaces                      tab-separated listing for menu bar plugins
   keys                            keyboard shortcuts (bind lines) and how often each fired
+  perf                            how long the last actions took, and which app was slowest
   bind <combo> [app <re>] <action> add a shortcut until the next reload (see tesselrc)
   unbind <combo>                  remove a combo's shortcuts until the next reload
   debug <window id>
