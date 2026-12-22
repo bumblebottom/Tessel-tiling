@@ -1404,7 +1404,12 @@ fn fuzz_session(seed: u64, steps: usize) {
     } else {
         vec![mbp()]
     };
-    let mut s = Sim::with_monitors(cfg(), mons);
+    // some sessions: app1's windows open on workspace 3, app2's quietly on 2
+    let mut c = cfg();
+    if seed.is_multiple_of(3) {
+        c.ws_rules = Config::parse("workspace 3 app ^app1$\nworkspace 2 silent app ^app2$\n").0.ws_rules;
+    }
+    let mut s = Sim::with_monitors(c, mons);
     let mut feasible = true;
     let mut log = vec![];
     for _step in 0..steps {
@@ -1487,7 +1492,9 @@ fn fuzz_session(seed: u64, steps: usize) {
                         "layout toggle-float",
                         "zoom",
                         "workspace back",
-                    ][r.below(4) as usize],
+                        "focus next",
+                        "focus prev",
+                    ][r.below(6) as usize],
                 );
             }
             _ => s.run(0.01 * r.below(10) as f64),
@@ -1510,8 +1517,14 @@ fn fuzz_session(seed: u64, steps: usize) {
             let tiles = s.model.wss[&ws].tree.leaves();
             let sum_w: f64 = tiles.iter().map(|w| s.model.wins[w].min.0).sum();
             let sum_h: f64 = tiles.iter().map(|w| s.model.wins[w].min.1).sum();
+            // and the tree's own needs: every tile gets at least the layout's floor
+            let wins = &s.model.wins;
+            let mins = |w: Wid| wins.get(&w).map_or((0.0, 0.0), |x| x.min);
+            let (need_w, need_h) = s.model.wss[&ws].tree.min_size(s.model.cfg.gap, &mins);
             sum_w + 20.0 * tiles.len() as f64 <= area.w * 0.5
                 && sum_h + 20.0 * tiles.len() as f64 <= area.h * 0.5
+                && need_w <= area.w
+                && need_h <= area.h
         })
     };
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.check(ok)));
@@ -2288,4 +2301,111 @@ fn query_json_edge_cases_and_consistency() {
     assert!(s.cmd("query --jsno").is_err());
     assert!(s.cmd("query --json extra").is_err());
     assert_valid_json(&s.cmd("query --json").unwrap());
+}
+
+// ------------------------------------------------------------ workspace rules
+
+fn ruled(rules: &str) -> Sim {
+    let mut c = cfg();
+    let (p, errs) = Config::parse(rules);
+    assert!(errs.is_empty(), "{errs:?}");
+    c.ws_rules = p.ws_rules;
+    Sim::new(c)
+}
+
+#[test]
+fn workspace_rule_sends_a_new_window_and_follows_it() {
+    let mut s = ruled("workspace 3 app ^Slack$\n");
+    let k = s.open("kitty");
+    s.run(0.3);
+    let sl = s.open("Slack");
+    s.run(1.0);
+    assert_eq!(s.model.wins[&sl].ws, 3);
+    assert_eq!(s.model.active_ws(), 3, "not taken there");
+    assert_eq!(s.focused, Some(sl));
+    assert_eq!(s.frame(sl), s.area(), "tiled alone on 3");
+    assert!(s.model.wins[&k].hidden);
+    // moved back by hand: the rule doesn't fight it
+    s.cmd("send 1 --follow").unwrap();
+    s.run(1.0);
+    assert_eq!(s.model.wins[&sl].ws, 1);
+    assert_eq!(s.model.active_ws(), 1);
+    s.check(true);
+}
+
+#[test]
+fn silent_workspace_rule_keeps_you_where_you_are() {
+    let mut s = ruled("workspace 4 silent app ^Music$\n");
+    let k = s.open("kitty");
+    s.run(0.3);
+    let m = s.open("Music"); // the app takes focus, as a launching app does
+    s.run(1.5);
+    assert_eq!(s.model.wins[&m].ws, 4);
+    assert_eq!(s.model.active_ws(), 1, "followed a silent rule");
+    assert_eq!(s.focused, Some(k), "focus not given back");
+    assert!(s.model.wins[&m].hidden);
+    assert_eq!(s.frame(k), s.area());
+    // later, going to it by hand (cmd-tab) still works as usual
+    s.focused = Some(m);
+    s.run(1.0);
+    assert_eq!(s.model.active_ws(), 4);
+    s.check(true);
+}
+
+#[test]
+fn workspace_rule_catches_a_late_title_and_leaves_other_windows() {
+    let mut s = ruled("workspace 2 silent title Settings$\n");
+    let a = s.open("App");
+    s.run(0.3);
+    let b = s.open("App");
+    s.run(0.3);
+    assert_eq!(s.model.wins[&b].ws, 1);
+    s.win_mut(b).unwrap().title = "App Settings".into();
+    s.run(1.0);
+    assert_eq!(s.model.wins[&b].ws, 2);
+    assert_eq!(s.model.wins[&a].ws, 1);
+    assert_eq!(s.model.active_ws(), 1);
+    // an old window getting a matching title later is left alone
+    s.run(4.0);
+    s.win_mut(a).unwrap().title = "Old Settings".into();
+    s.run(0.5);
+    assert_eq!(s.model.wins[&a].ws, 1);
+    s.check(true);
+}
+
+#[test]
+fn focus_next_and_prev_cycle_tiles_then_floats() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    s.run(0.3);
+    let b = s.open("b");
+    s.run(0.3);
+    let c = s.open("c");
+    s.run(0.3);
+    s.cmd("float").unwrap(); // c floats
+    s.run(0.3);
+    s.focused = Some(a);
+    s.run(0.3);
+    let mut seen = vec![];
+    for _ in 0..4 {
+        s.cmd("focus next").unwrap();
+        s.run(0.3);
+        seen.push(s.focused.unwrap());
+    }
+    assert_eq!(seen, vec![b, c, a, b], "tile order, then the float, wrapping");
+    s.cmd("focus prev").unwrap();
+    s.run(0.3);
+    assert_eq!(s.focused, Some(a));
+    s.cmd("focus prev").unwrap();
+    s.run(0.3);
+    assert_eq!(s.focused, Some(c), "wraps backwards to the float");
+    // windows of other workspaces are never picked
+    s.cmd("send 2").unwrap();
+    s.run(0.5);
+    for _ in 0..3 {
+        s.cmd("focus next").unwrap();
+        s.run(0.3);
+        assert_ne!(s.focused, Some(c));
+    }
+    s.check(true);
 }

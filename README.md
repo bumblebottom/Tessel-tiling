@@ -19,7 +19,10 @@ comparison and a config translation table.
   desktop; windows of hidden workspaces are parked in a screen corner. Switching is
   instant, with no desktop-slide animation. Quitting tessel brings every window back.
 - **Built-in keyboard shortcuts**: no skhd needed. Shortcuts can run tessel commands or
-  shell commands, resend a different key, or apply only in one app.
+  shell commands, resend a different key, or apply only in one app, and modes (Hyprland's
+  submaps) make plain keys do something until Escape.
+- **Workspace rules**: an app's new windows open on its workspace (Slack on 3, Music on
+  5), taking you there or quietly.
 - **Mouse**: modifier+drag moves a window, modifier+right-drag resizes it, dropping a
   tile on another swaps them. Optional focus follows mouse.
 - **Menu bar**: TesselBar shows the workspaces and the current layout, and switches
@@ -38,6 +41,9 @@ comparison and a config translation table.
 brew install bumblebottom/tap/tessel
 tessel setup
 ```
+
+On Apple Silicon this downloads a ready-made build; Intel Macs compile it (a minute or
+so, with Rust installed as a build dependency).
 
 `tessel setup` puts the launcher app in `/Applications/Tessel.app`, writes
 `~/.config/tessel/tesselrc` if you don't have one, and starts tessel at login
@@ -96,6 +102,8 @@ The default shortcuts (`config/tesselrc.example`) use the Option key (⌥):
 | Option + H/J/K/L or arrows | focus left / down / up / right |
 | Shift+Option + H/J/K/L | swap with the neighbour |
 | Ctrl+Option + H/J/K/L | resize (move that edge) |
+| Option + N / P | focus the next / previous window of the workspace |
+| Option + M, then H/J/K/L | resize mode: H/J/K/L resize until Escape or Return |
 | Option + 1…9 | show workspace N (Option+Tab: the previous one) |
 | Shift+Option + 1…9 | send the window to workspace N (you stay) |
 | Option + F | zoom (full screen within the layout) |
@@ -111,6 +119,7 @@ Everything is also a command:
 
 ```
 tessel focus|swap <west|east|north|south>      (h/j/k/l work too)
+tessel focus next|prev             # cycle the workspace's windows: tiles, then floating
 tessel resize <dir> [px]           # moves the edge on that side (default 40)
 tessel float | zoom | split | close
 tessel workspace <n|next|prev|back>
@@ -121,6 +130,7 @@ tessel show <window id>            # go to that window's workspace and focus it
 tessel tour                        # interactive walk-through of every feature
 tessel reload | query [--json] | workspaces | keys | perf | debug <id>
 tessel bind <combo> … | unbind <combo>   # change shortcuts until the next reload
+tessel mode <name|default>         # switch shortcut mode (see Keyboard shortcuts)
 tessel --window <id> <cmd>         # act on a window other than the focused one
 tessel rescue                      # no daemon needed: bring parked windows back on screen
 ```
@@ -157,6 +167,8 @@ layout dwindle                 # default layout: dwindle | stack | float
 tile_workspaces 1 2 3          # optional: only these workspaces tile
 float app ^Calculator$         # float rules: app / title regex, "!" negates
 float title (Settings|Preferences)$
+workspace 3 app ^Slack$        # Slack's new windows open on 3, and you go there
+workspace 5 silent app ^Music$ # ...or open there quietly: you stay where you are
 mouse_modifier opt             # option+drag moves, option+right-drag resizes (off to disable)
 focus_follows_mouse off
 floats_on_top on               # floating windows stay above tiles
@@ -185,6 +197,25 @@ bind ctrl-t app (?i)^firefox$ key cmd-t   # only in Firefox: send Cmd+T instead
 - Shell commands get `~/.local/bin` and Homebrew on `PATH`, and run in their own
   process group, so apps they start survive a tessel restart.
 - `tessel keys` lists the bindings and how often each fired.
+
+Modes (Hyprland's submaps) let plain keys do something for a while:
+
+```
+bind opt-m mode resize         # Option+M enters "resize"
+mode resize                    # the bind lines below work only in it...
+bind h resize west 40
+bind l resize east 40
+bind return mode default       # ...and leave it like this, or with Escape
+mode default                   # back to the normal bindings
+```
+
+In a mode only its own bindings work; other keys reach the app as usual, and Escape
+always leaves (unless the mode binds it). TesselBar shows the mode's name while it's on.
+
+Workspace rules (`workspace <n> [silent] app <regex> [title <regex>]`) apply to new
+windows only, using the first rule that matches. A title the app sets within a few seconds
+of opening the window still counts. Windows that were already open, or that you move
+yourself, are left alone.
 - `tools/lockscreen.c` (installed as `~/.local/bin/lockscreen`) locks the screen, for
   a binding such as `bind shift+cmd-l exec lockscreen`.
 

@@ -23,6 +23,10 @@ float app ^Calculator$
 float app ^Archive Utility$
 float title (Settings|Preferences)$
 
+# ---- workspace rules: where an app's new windows open (first match wins) ----
+# workspace 3 app ^Slack$          # opens on 3, and you go there with it
+# workspace 5 silent app ^Music$   # opens on 5 quietly: you stay where you are
+
 # ---- hook ----
 # on_workspace_change <shell command>   (runs after every workspace switch)
 
@@ -81,6 +85,24 @@ bind shift+opt-6 send 6
 bind shift+opt-7 send 7
 bind shift+opt-8 send 8
 bind shift+opt-9 send 9
+
+# cycle the windows of the workspace (tiles in order, then floating ones)
+bind opt-n focus next
+bind opt-p focus prev
+
+# resize mode: Option+M, then H/J/K/L (or arrows) resize until Escape or Return
+bind opt-m mode resize
+mode resize
+bind h resize west 40
+bind j resize south 40
+bind k resize north 40
+bind l resize east 40
+bind left resize west 40
+bind down resize south 40
+bind up resize north 40
+bind right resize east 40
+bind return mode default
+mode default
 
 # apps
 bind opt-return exec open -na Terminal

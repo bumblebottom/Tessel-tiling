@@ -147,7 +147,47 @@ fn link(ctx: &Ctx, name: &str, target: &Path) {
     }
 }
 
+/// Other window managers (and hotkey daemons) that fight tessel over windows and keys:
+/// (process name, what it is, how to stop it).
+const RIVALS: &[(&str, &str, &str)] = &[
+    ("yabai", "yabai (a tiling window manager)", "yabai --stop-service"),
+    ("skhd", "skhd (its shortcuts would fire as well as tessel's)", "skhd --stop-service"),
+    ("AeroSpace", "AeroSpace (a tiling window manager)", "quit it, and turn off its start-at-login setting"),
+    ("Amethyst", "Amethyst (a tiling window manager)", "quit it, and turn off its \"Start Amethyst on login\""),
+    ("chunkwm", "chunkwm (a tiling window manager)", "brew services stop chunkwm"),
+];
+
+/// Running rivals: (what, how to stop it).
+pub fn rivals() -> Vec<(&'static str, &'static str)> {
+    RIVALS
+        .iter()
+        .filter(|(name, ..)| {
+            std::process::Command::new("/usr/bin/pgrep")
+                .args(["-x", name])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .map(|&(_, what, stop)| (what, stop))
+        .collect()
+}
+
+fn warn_rivals() {
+    let found = rivals();
+    if found.is_empty() {
+        return;
+    }
+    eprintln!();
+    eprintln!("warning: another window manager or hotkey tool is running. They fight tessel over");
+    eprintln!("windows and keys, and tessel will look broken until it's stopped:");
+    for (what, stop) in found {
+        eprintln!("  {what}: {stop}");
+    }
+    eprintln!();
+}
+
 pub fn setup(dry: bool) -> i32 {
+    warn_rivals();
     let ctx = Ctx {
         dry,
         home: PathBuf::from(std::env::var("HOME").unwrap_or_default()),

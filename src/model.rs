@@ -251,6 +251,12 @@ pub struct Model {
     follow: Option<(Wid, Option<Wid>, usize, f64)>,
     /// When a window on a shown workspace last closed (or was asked to).
     last_close: f64,
+    /// New windows not yet matched by a workspace rule: the workspace they opened on
+    /// (a title set just after opening still gets the rule).
+    fresh: HashMap<Wid, usize>,
+    /// Windows a `silent` workspace rule sent away (until when): their app taking focus
+    /// doesn't take you to them.
+    quiet: HashMap<Wid, f64>,
     /// `close` asked of these windows (when): a follow decision waits until they're gone.
     closing: HashMap<Wid, f64>,
     /// `float` toggles: true = float, false = tile (beats rules and window kind).
@@ -306,6 +312,8 @@ impl Model {
             reasserted: false,
             intended_focus: None,
             follow: None,
+            fresh: HashMap::new(),
+            quiet: HashMap::new(),
             last_close: f64::MIN,
             closing: HashMap::new(),
             float_override: HashMap::new(),
@@ -511,6 +519,7 @@ impl Model {
                 .copied()
                 .unwrap_or_else(|| self.active_ws())
         } else {
+            self.fresh.insert(info.wid, self.active_ws());
             self.active_ws()
         };
         let floating = info.kind == Kind::Fixed
@@ -552,6 +561,39 @@ impl Model {
         };
         self.wins.insert(info.wid, win);
         self.place(info.wid);
+        self.apply_ws_rule(info.wid);
+    }
+
+    /// `workspace <n> [silent] app/title`: a new window that matches goes to workspace n,
+    /// and you with it unless the rule is silent. Once per window, while it's new.
+    fn apply_ws_rule(&mut self, w: Wid) {
+        let Some(&opened_on) = self.fresh.get(&w) else {
+            return;
+        };
+        let Some(win) = self.wins.get(&w) else {
+            self.fresh.remove(&w);
+            return;
+        };
+        if win.ws != opened_on || self.now - win.first_seen > 3.0 {
+            self.fresh.remove(&w); // moved by hand meanwhile, or not new any more
+            return;
+        }
+        let Some((ws, silent)) = self
+            .cfg
+            .ws_rule(&win.app, &win.title)
+            .map(|r| (r.ws, r.silent))
+        else {
+            return;
+        };
+        self.fresh.remove(&w);
+        if ws == win.ws {
+            return;
+        }
+        self.log.push(format!("window {w} ({}): workspace rule, to workspace {ws}", win.app));
+        if silent {
+            self.quiet.insert(w, self.now + 3.0);
+        }
+        self.cmd_send(w, ws, !silent);
     }
 
     /// Put a known window into its workspace's structures (tree or floats).
@@ -638,6 +680,7 @@ impl Model {
         for w in gone {
             self.remove_window(w, s.native_space_changed);
         }
+        let mut late_titles = vec![];
         // back to front: the oldest window becomes the first tile when adopting
         for info in s.windows.iter().rev() {
             match self.wins.get_mut(&info.wid) {
@@ -646,6 +689,9 @@ impl Model {
                     win.app.clone_from(&info.app);
                     if win.title != info.title {
                         win.title.clone_from(&info.title);
+                        if self.fresh.contains_key(&info.wid) {
+                            late_titles.push(info.wid);
+                        }
                         // apps often set the real title just after opening the window: title
                         // rules get a few seconds to catch it
                         let young = self.now - win.first_seen < 3.0;
@@ -664,6 +710,13 @@ impl Model {
                 None => self.add_window(info),
             }
         }
+        for w in late_titles {
+            self.apply_ws_rule(w);
+        }
+        let (now, wins) = (self.now, &self.wins);
+        self.fresh
+            .retain(|w, _| wins.get(w).is_some_and(|x| now - x.first_seen <= 3.0));
+        self.quiet.retain(|w, until| now < *until && wins.contains_key(w));
         // tree leaves must be known tiled windows of that workspace (a restored tree can
         // name windows that are gone or float now); pending ones keep their place
         let wins = &self.wins;
@@ -728,6 +781,19 @@ impl Model {
             return;
         }
         // focus landed on a window of a hidden workspace
+        if self.quiet.contains_key(&w) {
+            // a silent workspace rule sent it there: its app activating doesn't take you
+            self.quiet.remove(&w);
+            match prev.filter(|p| {
+                self.wins
+                    .get(p)
+                    .is_some_and(|x| self.monitor_showing(x.ws).is_some())
+            }) {
+                Some(p) => self.focus_window(p),
+                None => self.focus_active_ws(),
+            }
+            return;
+        }
         if self.now < self.suppress_until && self.intended_focus != Some(w) {
             // a side effect of our own switch/close (macOS picked some window of the
             // app): put focus back where it belongs, once
@@ -1606,6 +1672,10 @@ impl Model {
         };
         let need = || focused.ok_or_else(|| "no focused window".to_string());
         match cmd {
+            "focus" if matches!(args.get(1).copied(), Some("next" | "prev")) => {
+                self.cmd_cycle(focused, args[1] == "next");
+                Ok(String::new())
+            }
             "focus" => self.cmd_focus(focused, dir()?),
             "swap" | "move" => self.cmd_swap(need()?, dir()?),
             "resize" => {
@@ -1823,6 +1893,32 @@ impl Model {
             .map(|m| (m.id, m.frame))
             .collect();
         neighbor(from, d, &rs)
+    }
+
+    /// `focus next|prev`: the workspace's windows in tile order, then floating ones
+    /// (Hyprland's cyclenext), wrapping around.
+    fn cmd_cycle(&mut self, focused: Option<Wid>, forward: bool) {
+        let ws = focused
+            .and_then(|f| self.wins.get(&f))
+            .map(|x| x.ws)
+            .filter(|&ws| self.monitor_showing(ws).is_some())
+            .unwrap_or_else(|| self.active_ws());
+        let Some(st) = self.wss.get(&ws) else { return };
+        let ok = |w: &Wid| self.wins.get(w).is_some_and(|x| x.ws == ws && !x.hidden);
+        let mut order: Vec<Wid> = st.tree.leaves().into_iter().filter(ok).collect();
+        order.extend(st.floats.iter().copied().filter(ok));
+        if order.is_empty() {
+            return;
+        }
+        let n = order.len();
+        let next = match focused.and_then(|f| order.iter().position(|&x| x == f)) {
+            Some(i) if forward => order[(i + 1) % n],
+            Some(i) => order[(i + n - 1) % n],
+            None => order[0],
+        };
+        if Some(next) != focused {
+            self.focus_window(next); // focusing raises it too
+        }
     }
 
     fn cmd_focus(&mut self, focused: Option<Wid>, d: Dir) -> Result<String, String> {

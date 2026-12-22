@@ -10,12 +10,18 @@
 //!   float app ^Calculator$    # rules: app / title regex, window floats ("!" negates)
 //!   float title (Settings|Preferences)$
 //!   float app ^Steam$ title !^Steam$
+//!   workspace 3 app ^Slack$   # new windows of matching apps open on workspace 3, and
+//!   workspace 5 silent app ^Music$   # you go there with them (unless "silent")
 //!   on_workspace_change <shell command>   # alias: on_space_change
 //!   mouse_modifier opt        # option+drag moves, option+right-drag resizes (off to disable)
 //!   focus_follows_mouse on    # focus (without raising) the window under the pointer
 //!   floats_on_top off         # let tiles cover floating windows (default: on)
 //!   hide_corner auto          # where hidden workspaces park windows: auto | left | right
 //!   bind alt-h focus west     # keyboard shortcut (see keys.rs: exec / key / app)
+//!   bind opt-r mode resize    # enter a mode; binds after `mode resize` (until
+//!   mode resize               # `mode default`) work only in it
+//!   bind h resize west 40
+//!   mode default
 use regex_lite::Regex;
 
 pub const MOD_SHIFT: u64 = 0x0002_0000;
@@ -48,6 +54,15 @@ impl Matcher {
     pub fn matches(&self, s: &str) -> bool {
         self.re.is_match(s) != self.negate
     }
+}
+
+/// `workspace <n> [silent] <rule>`: where a matching new window opens.
+#[derive(Clone, Debug)]
+pub struct WsRule {
+    pub ws: usize,
+    /// Open it there without going there.
+    pub silent: bool,
+    pub rule: Rule,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -104,6 +119,7 @@ pub struct Config {
     pub layout: LayoutKind,
     pub tile_workspaces: Option<Vec<usize>>,
     pub float_rules: Vec<Rule>,
+    pub ws_rules: Vec<WsRule>,
     pub on_workspace_change: Option<String>,
     pub mouse_modifier: u64,
     pub focus_follows_mouse: bool,
@@ -124,6 +140,7 @@ impl Default for Config {
             layout: LayoutKind::Dwindle,
             tile_workspaces: None,
             float_rules: vec![],
+            ws_rules: vec![],
             on_workspace_change: None,
             mouse_modifier: 0,
             focus_follows_mouse: false,
@@ -170,6 +187,11 @@ impl Config {
         self.float_rules.iter().any(|r| r.matches(app, title))
     }
 
+    /// The first workspace rule a new window matches.
+    pub fn ws_rule(&self, app: &str, title: &str) -> Option<&WsRule> {
+        self.ws_rules.iter().find(|r| r.rule.matches(app, title))
+    }
+
     pub fn load() -> (Config, Vec<String>) {
         Config::parse(&std::fs::read_to_string(path()).unwrap_or_default())
     }
@@ -177,6 +199,10 @@ impl Config {
     pub fn parse(text: &str) -> (Config, Vec<String>) {
         let mut errs = vec![];
         let mut c = Config::default();
+        // the mode `bind` lines belong to ("" = the normal bindings)
+        let mut mode = String::new();
+        // where each mode is entered from (`mode x` actions), to check they exist
+        let mut entered: Vec<(usize, String)> = vec![];
         for (n, raw) in text.lines().enumerate() {
             let mut line = raw.trim();
             if line.starts_with('#') {
@@ -248,6 +274,21 @@ impl Config {
                     Ok(r) => c.float_rules.push(r),
                     Err(e) => err(e),
                 },
+                "workspace" => {
+                    let (n, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                    let after = after.trim_start();
+                    let (silent, after) = match after.strip_prefix("silent") {
+                        Some(a) if a.starts_with(char::is_whitespace) => (true, a.trim_start()),
+                        _ => (false, after),
+                    };
+                    match (n.parse::<usize>(), parse_rule(after)) {
+                        (Ok(ws), Ok(rule)) if (1..=99).contains(&ws) => {
+                            c.ws_rules.push(WsRule { ws, silent, rule })
+                        }
+                        (Ok(_), Err(e)) => err(format!("workspace: {e}")),
+                        _ => err("workspace: <1-99> [silent] app <regex> [title <regex>]".into()),
+                    }
+                }
                 "on_space_change" | "on_workspace_change" => {
                     c.on_workspace_change = (!rest.is_empty()).then(|| rest.to_string())
                 }
@@ -265,10 +306,19 @@ impl Config {
                     "off" | "false" => c.floats_on_top = false,
                     _ => err("floats_on_top: on|off".into()),
                 },
+                "mode" => match rest.split_whitespace().collect::<Vec<_>>()[..] {
+                    [m] if m == crate::keys::DEFAULT_MODE || m == "end" => mode.clear(),
+                    [m] if !m.contains(':') => mode = m.to_string(),
+                    _ => err("mode: one name (mode default ends a mode)".into()),
+                },
                 "bind" => match crate::keys::parse_bind(rest) {
-                    Ok(b) => {
+                    Ok(mut b) => {
+                        b.mode.clone_from(&mode);
+                        if let crate::keys::Action::Mode(m) = &b.action {
+                            entered.push((n + 1, m.clone()));
+                        }
                         let app = |x: &crate::keys::Bind| x.app.as_ref().map(|m| m.to_string());
-                        if c.binds.iter().any(|o| o.mods == b.mods && o.key == b.key && app(o) == app(&b)) {
+                        if c.binds.iter().any(|o| o.mode == b.mode && o.mods == b.mods && o.key == b.key && app(o) == app(&b)) {
                             err(format!(
                                 "{} is already bound above; this line never fires",
                                 crate::keys::combo_name(b.mods, &b.key)
@@ -285,6 +335,11 @@ impl Config {
                     _ => err("hide_corner: auto | left | right".into()),
                 },
                 _ => err(format!("unknown setting {key:?}")),
+            }
+        }
+        for (line, m) in entered {
+            if m != crate::keys::DEFAULT_MODE && !c.binds.iter().any(|b| b.mode == m) {
+                errs.push(format!("line {line}: mode {m:?} has no bindings (add `mode {m}` and bind lines after it)"));
             }
         }
         (c, errs)
@@ -350,6 +405,24 @@ mod tests {
         assert!(!r.matches("Steam", "Steam"));
         assert!(parse_rule("app").is_err());
         assert!(parse_rule("bogus x").is_err());
+    }
+
+    #[test]
+    fn workspace_rules() {
+        let (c, errs) = Config::parse(
+            "workspace 3 app ^Slack$\nworkspace 5 silent app ^Music$ title !Mini\nworkspace x app a\nworkspace 2\nworkspace 4 silent",
+        );
+        assert_eq!(errs.len(), 3, "{errs:?}");
+        assert_eq!(c.ws_rules.len(), 2);
+        let r = c.ws_rule("Slack", "general").unwrap();
+        assert_eq!((r.ws, r.silent), (3, false));
+        let r = c.ws_rule("Music", "Library").unwrap();
+        assert_eq!((r.ws, r.silent), (5, true));
+        assert!(c.ws_rule("Music", "Mini Player").is_none());
+        assert!(c.ws_rule("kitty", "").is_none());
+        // an app called "silent..." isn't the keyword
+        let (c, errs) = Config::parse("workspace 2 app ^silent$");
+        assert!(errs.is_empty() && !c.ws_rules[0].silent);
     }
 
     #[test]

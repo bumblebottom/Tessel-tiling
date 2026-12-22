@@ -259,6 +259,9 @@ fn parse_bindings(text: &str) -> Vec<Binding> {
             let mut w = l.split_whitespace();
             let hits = w.next()?.parse().ok()?;
             let combo = w.next()?.to_string();
+            if combo.contains(':') {
+                return None; // a mode's binding (resize:h): the tour shows the normal ones
+            }
             let mut rest: Vec<&str> = w.collect();
             if rest.first() == Some(&"app") {
                 rest.drain(..2.min(rest.len()));

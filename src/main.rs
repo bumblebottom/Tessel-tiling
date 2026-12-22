@@ -183,6 +183,11 @@ impl Daemon {
             }
         }
         self.model.write_signature(&mut self.listed_buf);
+        if let Some(m) = keys::mode() {
+            self.listed_buf.push_str("mode\t");
+            self.listed_buf.push_str(&m);
+            self.listed_buf.push('\n');
+        }
         if self.listed_buf != self.listed {
             std::mem::swap(&mut self.listed, &mut self.listed_buf);
             platform::notify_changed();
@@ -259,10 +264,26 @@ impl Daemon {
             Some("unbind") => {
                 let (mods, key) = keys::parse_combo(args.get(1).ok_or("unbind <combo>")?)?;
                 let before = self.model.cfg.binds.len();
-                self.model.cfg.binds.retain(|b| !(b.mods == mods && b.key == key));
+                self.model.cfg.binds.retain(|b| !(b.mode.is_empty() && b.mods == mods && b.key == key));
                 keys::set(&self.model.cfg.binds);
                 let n = before - self.model.cfg.binds.len();
                 return if n == 0 { Err("no such binding".into()) } else { Ok(format!("removed {n}\n")) };
+            }
+            Some("mode") => {
+                let m = args.get(1).ok_or("mode <name|default>")?;
+                if *m != keys::DEFAULT_MODE && !self.model.cfg.binds.iter().any(|b| b.mode == *m) {
+                    return Err(format!("no mode {m:?} in the config"));
+                }
+                keys::set_mode(m);
+                return Ok(String::new());
+            }
+            Some("workspaces" | "desktops") => {
+                let mut out = self.model.listing();
+                // a shortcut mode (bind ... mode x) is active: menu bars can show it
+                if let Some(m) = keys::mode() {
+                    out += &format!("mode\t{m}\n");
+                }
+                return Ok(out);
             }
             Some("perf") => {
                 let mut out = String::from(
@@ -775,11 +796,22 @@ fn daemon() {
     if !keys::input_monitoring(true) {
         log("keyboard shortcuts need Input Monitoring: System Settings > Privacy & Security > Input Monitoring > Tessel");
     }
+    // a mode change: the next pass posts the change notification (menu bars show it)
+    keys::on_mode_change(wake_main);
     if keys::install(key_command) {
         log(format!("keyboard shortcuts on ({} bindings)", with_d(|d| d.model.cfg.binds.len()).unwrap_or(0)));
     } else {
         log("could not create the keyboard event tap; shortcuts disabled");
     }
+    // another tiling window manager fighting over the same windows looks like tessel
+    // misbehaving: say so (off the main thread: it runs pgrep)
+    std::thread::spawn(|| {
+        let found = setup::rivals();
+        if let Some((what, stop)) = found.first() {
+            log(format!("another window manager is running: {what}; to stop it: {stop}"));
+            notify("tessel", &format!("{what} is also running: stop it ({stop})"));
+        }
+    });
     std::thread::spawn(move || serve(listener));
     if QUIT.load(Ordering::SeqCst) {
         shutdown();
@@ -892,6 +924,7 @@ usage: tessel <command> [--window <id>]
 
 window (the focused one, or --window <id>):
   focus <west|east|north|south>   move focus (crosses to the next display at the edge)
+  focus next|prev                 cycle the workspace's windows (tiles, then floating ones)
   swap <dir>                      swap with the neighbouring tile (or move to that display)
   resize <dir> [px]               move the edge on that side (default 40px)
   float                           toggle floating
@@ -914,6 +947,7 @@ daemon:
   query [--json]                  workspaces, trees, windows (--json: for scripts)
   workspaces                      tab-separated listing for menu bar plugins
   keys                            keyboard shortcuts (bind lines) and how often each fired
+  mode <name|default>             switch shortcut mode (bind ... mode <name>; Escape leaves)
   perf                            how long the last actions took, and which app was slowest
   bind <combo> [app <re>] <action> add a shortcut until the next reload (see tesselrc)
   unbind <combo>                  remove a combo's shortcuts until the next reload

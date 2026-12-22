@@ -11,6 +11,10 @@
 //! A binding with `app <regex>` applies only while that app is frontmost; if none of a
 //! combo's bindings apply, the key goes to the app as usual.
 //!
+//! Modes (Hyprland's submaps): `bind opt-r mode resize` enters a mode; the `bind` lines
+//! after a `mode resize` line (until `mode default`) work only in it, and only they do.
+//! Escape leaves any mode (unless the mode binds escape); other keys reach the app.
+//!
 //! The tap runs on its own thread, so a busy main loop can never stall typing: the
 //! callback only looks the key up, then hands the action off (tessel commands to the
 //! main loop, shell commands and synthetic keys to a short-lived thread).
@@ -33,10 +37,16 @@ pub enum Action {
     Exec(String),
     /// Post this key combo to the frontmost app.
     Key(u64, String),
+    /// Switch to this mode ("default": the normal bindings).
+    Mode(String),
 }
+
+pub const DEFAULT_MODE: &str = "default";
 
 #[derive(Clone, Debug)]
 pub struct Bind {
+    /// The mode it works in ("" = the normal bindings).
+    pub mode: String,
     pub mods: u64,
     pub key: String,
     pub app: Option<Matcher>,
@@ -58,6 +68,8 @@ const COMMANDS: &[&str] = &[
     "focus", "swap", "resize", "float", "zoom", "split", "close", "send", "workspace",
     "desktop", "layout", "balance", "rotate", "mirror", "show", "reload",
 ];
+
+const ESCAPE: u16 = 53;
 
 /// Named keys: macOS virtual key codes (layout independent).
 const NAMED: &[(&str, u16)] = &[
@@ -167,6 +179,13 @@ pub fn parse_bind(s: &str) -> Result<Bind, String> {
             }
             Action::Exec(cmd.to_string())
         }
+        Some("mode") => {
+            let name = match words.get(1..) {
+                Some([n]) => *n,
+                _ => return Err(format!("bind {combo}: mode needs one name")),
+            };
+            Action::Mode(name.to_string())
+        }
         Some("key") => {
             if words.len() > 2 {
                 return Err(format!("bind {combo}: unexpected extra argument {:?}", words[2]));
@@ -185,7 +204,7 @@ pub fn parse_bind(s: &str) -> Result<Bind, String> {
             }
         }
     };
-    Ok(Bind { mods, key, app, action })
+    Ok(Bind { mode: String::new(), mods, key, app, action })
 }
 
 /// Add or replace a runtime binding with the same (mods, key, app) so it is never
@@ -193,7 +212,8 @@ pub fn parse_bind(s: &str) -> Result<Bind, String> {
 pub fn upsert_bind(binds: &mut Vec<Bind>, b: Bind) {
     let app = b.app.as_ref().map(|m| m.to_string());
     binds.retain(|o| {
-        !(o.mods == b.mods
+        !(o.mode == b.mode
+            && o.mods == b.mods
             && o.key == b.key
             && o.app.as_ref().map(|m| m.to_string()) == app)
     });
@@ -226,8 +246,39 @@ struct Entry {
     hits: AtomicUsize,
 }
 
-type Table = HashMap<(u16, u64), Vec<Arc<Entry>>>;
+/// (mode, key code, modifiers) -> bindings.
+type Table = HashMap<(String, u16, u64), Vec<Arc<Entry>>>;
 static TABLE: RwLock<Option<Table>> = RwLock::new(None);
+/// The current mode ("" = normal bindings).
+static MODE: RwLock<String> = RwLock::new(String::new());
+/// Told when the mode changes (the daemon posts its change notification).
+static ON_MODE: Mutex<Option<fn()>> = Mutex::new(None);
+
+/// The current mode, or None for the normal bindings.
+pub fn mode() -> Option<String> {
+    let m = MODE.read().unwrap();
+    (!m.is_empty()).then(|| m.clone())
+}
+
+/// Switch mode (`default` or "" for the normal bindings). Any thread.
+pub fn set_mode(name: &str) {
+    let name = if name == DEFAULT_MODE { "" } else { name };
+    {
+        let mut m = MODE.write().unwrap();
+        if *m == name {
+            return;
+        }
+        *m = name.to_string();
+    }
+    if let Some(f) = *ON_MODE.lock().unwrap() {
+        f();
+    }
+}
+
+/// Call `f` whenever the mode changes.
+pub fn on_mode_change(f: fn()) {
+    *ON_MODE.lock().unwrap() = Some(f);
+}
 static TAP: AtomicUsize = AtomicUsize::new(0);
 /// Key presses the tap has seen (for `tessel keys`: proves the tap is alive).
 static SEEN: AtomicUsize = AtomicUsize::new(0);
@@ -271,6 +322,17 @@ fn keycode(key: &str, cache: &mut HashMap<char, Option<u16>>) -> Option<u16> {
 /// Main thread.
 pub fn set(binds: &[Bind]) {
     let _ = shell_path();
+    let t = build(binds);
+    // a mode that no longer exists (config changed): back to the normal bindings
+    let cur = MODE.read().unwrap().clone();
+    let keep = cur.is_empty() || t.keys().any(|k| k.0 == cur);
+    *TABLE.write().unwrap() = Some(t);
+    if !keep {
+        set_mode("");
+    }
+}
+
+fn build(binds: &[Bind]) -> Table {
     let mut cache = HashMap::new();
     let mut t: Table = HashMap::new();
     for b in binds {
@@ -288,13 +350,13 @@ pub fn set(binds: &[Bind]) {
             },
             _ => None,
         };
-        t.entry((code, b.mods)).or_default().push(Arc::new(Entry {
+        t.entry((b.mode.clone(), code, b.mods)).or_default().push(Arc::new(Entry {
             bind: b.clone(),
             send,
             hits: AtomicUsize::new(0),
         }));
     }
-    *TABLE.write().unwrap() = Some(t);
+    t
 }
 
 /// `tessel keys`: every binding with how often it fired since the last reload.
@@ -313,8 +375,11 @@ pub fn listing() -> String {
                 Action::Tessel(c) => c.clone(),
                 Action::Exec(c) => format!("exec {c}"),
                 Action::Key(m, k) => format!("key {}", combo_name(*m, k)),
+                Action::Mode(m) => format!("mode {m}"),
             };
-            let line = format!("{}{}  {}", combo_name(b.mods, &b.key), app, act);
+            // a mode's binding reads `resize:h`
+            let mode = if b.mode.is_empty() { String::new() } else { format!("{}:", b.mode) };
+            let line = format!("{mode}{}{}  {}", combo_name(b.mods, &b.key), app, act);
             (line, format!("{:>5}", e.hits.load(Ordering::Relaxed)))
         })
         .collect();
@@ -359,24 +424,17 @@ extern "C" fn callback(
         }
         let code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) as u16;
         let mods = CGEventGetFlags(event) & (MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_CMD);
-        let entry = {
-            let g = TABLE.read().unwrap();
-            let Some(list) = g.as_ref().and_then(|t| t.get(&(code, mods))) else {
-                return event;
-            };
-            let front = if list.iter().any(|e| e.bind.app.is_some()) {
-                frontmost()
-            } else {
-                String::new()
-            };
-            // an app's own binding wins over a general one, whatever the file order
-            match list
-                .iter()
-                .find(|e| e.bind.app.as_ref().is_some_and(|m| m.matches(&front)))
-                .or_else(|| list.iter().find(|e| e.bind.app.is_none()))
-            {
-                Some(e) => e.clone(),
-                None => return event, // not for this app: let it through
+        let mode = MODE.read().unwrap().clone();
+        let hit = match TABLE.read().unwrap().as_ref() {
+            Some(t) => lookup(t, &mode, code, mods, frontmost),
+            None => Hit::Pass,
+        };
+        let entry = match hit {
+            Hit::Bound(e) => e,
+            Hit::Pass => return event,
+            Hit::LeaveMode => {
+                set_mode("");
+                return std::ptr::null();
             }
         };
         let repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
@@ -391,6 +449,31 @@ extern "C" fn callback(
     std::ptr::null() // swallowed: the app never sees a bound key
 }
 
+enum Hit {
+    Bound(Arc<Entry>),
+    /// Not ours: the app gets the key.
+    Pass,
+    /// Escape in a mode that doesn't bind it.
+    LeaveMode,
+}
+
+/// What a key press does in `mode`. `front` names the frontmost app (asked only if a
+/// binding for this key is app-specific).
+fn lookup(t: &Table, mode: &str, code: u16, mods: u64, front: impl Fn() -> String) -> Hit {
+    let Some(list) = t.get(&(mode.to_string(), code, mods)) else {
+        if !mode.is_empty() && code == ESCAPE && mods == 0 {
+            return Hit::LeaveMode;
+        }
+        return Hit::Pass;
+    };
+    let front = if list.iter().any(|e| e.bind.app.is_some()) { front() } else { String::new() };
+    // an app's own binding wins over a general one, whatever the file order
+    list.iter()
+        .find(|e| e.bind.app.as_ref().is_some_and(|m| m.matches(&front)))
+        .or_else(|| list.iter().find(|e| e.bind.app.is_none()))
+        .map_or(Hit::Pass, |e| Hit::Bound(e.clone()))
+}
+
 fn dispatch(e: &Entry) {
     match &e.bind.action {
         Action::Tessel(cmd) => {
@@ -399,6 +482,7 @@ fn dispatch(e: &Entry) {
             }
         }
         Action::Exec(cmd) => spawn_shell(cmd),
+        Action::Mode(m) => set_mode(m),
         Action::Key(mods, _) => {
             if let Some(code) = e.send {
                 let mods = *mods;
@@ -496,6 +580,60 @@ pub fn install(run: fn(String)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn action(h: Hit) -> String {
+        match h {
+            Hit::Bound(e) => match &e.bind.action {
+                Action::Tessel(c) => c.clone(),
+                Action::Mode(m) => format!("mode {m}"),
+                Action::Exec(c) => format!("exec {c}"),
+                Action::Key(..) => "key".into(),
+            },
+            Hit::Pass => "pass".into(),
+            Hit::LeaveMode => "leave".into(),
+        }
+    }
+
+    #[test]
+    fn modes() {
+        let (c, errs) = crate::config::Config::parse(
+            "bind opt-left focus west\n\
+             bind opt-r mode resize\n\
+             mode resize\n\
+             bind left resize west 40\n\
+             bind return mode default\n\
+             mode default\n\
+             bind opt-right focus east\n",
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+        let modes: Vec<&str> = c.binds.iter().map(|b| b.mode.as_str()).collect();
+        assert_eq!(modes, ["", "", "resize", "resize", ""]);
+        let t = build(&c.binds);
+        let none = || String::new();
+        let (left, right, ret, esc) = (123, 124, 36, ESCAPE);
+        // normal bindings
+        assert_eq!(action(lookup(&t, "", left, MOD_ALT, none)), "focus west");
+        assert_eq!(action(lookup(&t, "", left, 0, none)), "pass");
+        assert_eq!(action(lookup(&t, "", esc, 0, none)), "pass", "escape is the app's");
+        // in the mode: only its bindings; other keys reach the app; escape leaves
+        assert_eq!(action(lookup(&t, "resize", left, 0, none)), "resize west 40");
+        assert_eq!(action(lookup(&t, "resize", left, MOD_ALT, none)), "pass");
+        assert_eq!(action(lookup(&t, "resize", right, MOD_ALT, none)), "pass");
+        assert_eq!(action(lookup(&t, "resize", ret, 0, none)), "mode default");
+        assert_eq!(action(lookup(&t, "resize", esc, 0, none)), "leave");
+        assert_eq!(action(lookup(&t, "resize", esc, MOD_SHIFT, none)), "pass");
+
+        // entering a mode that has no bindings is reported
+        let (_, errs) = crate::config::Config::parse("bind opt-r mode resise\nmode resize\nbind h resize west\n");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("resise"));
+        // the same key in two modes is fine; twice in one mode isn't
+        let (_, errs) = crate::config::Config::parse(
+            "bind left focus west\nmode a\nbind left resize west\nbind left resize east\n",
+        );
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(crate::config::Config::parse("mode\n").1.len() == 1);
+    }
 
     #[test]
     fn combos() {

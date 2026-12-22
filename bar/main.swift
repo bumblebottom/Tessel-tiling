@@ -86,6 +86,7 @@ struct State: Equatable {
     var current = 0
     var all: [Int] = []
     var layout = "" // dwindle | stack | float of the current workspace
+    var mode = "" // a shortcut mode (bind ... mode resize), shown before the numbers
 }
 
 struct Drawn: Equatable {
@@ -99,6 +100,7 @@ func query() -> State? {
     var st = State()
     for line in s.split(separator: "\n") {
         let f = line.split(separator: "\t", omittingEmptySubsequences: false)
+        if f.count == 2, f[0] == "mode" { st.mode = String(f[1]); continue }
         guard f.count >= 3, f[0] == "workspace", let n = Int(f[1]) else { continue }
         st.all.append(n)
         if f[2] == "1" {
@@ -216,16 +218,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVali
         let cur = hexColor("current-color") ?? .controlAccentColor
         let other = hexColor("other-color") ?? .secondaryLabelColor
 
-        // (text, is current, gap before)
-        var segs: [(String, Bool, CGFloat)] = []
+        // (text, highlighted, gap before, dot under it)
+        var segs: [(String, Bool, CGFloat, Bool)] = []
         if let st = state {
-            for (k, n) in st.all.enumerated() {
-                segs.append(("\(n)", n == st.current, k == 0 ? 0 : size * 0.55))
+            if !st.mode.isEmpty {
+                segs.append((st.mode, true, 0, false))
+            }
+            for n in st.all {
+                segs.append(("\(n)", n == st.current, segs.isEmpty ? 0 : size * 0.55, n == st.current))
             }
         } else {
-            segs.append(("◇ ?", false, 0))
+            segs.append(("◇ ?", false, 0, false))
         }
-        let sizes = segs.map { (text, c, _) in
+        let sizes = segs.map { (text, c, _, _) in
             NSAttributedString(string: text, attributes: [.font: c ? bold : font]).size()
         }
         let pad: CGFloat = 2, dot: CGFloat = 3.5, baseline: CGFloat = 7
@@ -240,7 +245,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVali
             let curCG = cur.cgColor
             let otherCG = other.cgColor
             var x = pad
-            for (k, (text, c, before)) in segs.enumerated() {
+            for (k, (text, c, before, dotted)) in segs.enumerated() {
                 x += before
                 let str = NSAttributedString(
                     string: text,
@@ -248,7 +253,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVali
                 // Core Text draws at an exact baseline, so the bold and regular digits line up
                 ctx.textPosition = CGPoint(x: x, y: baseline)
                 CTLineDraw(CTLineCreateWithAttributedString(str), ctx)
-                if c {
+                if dotted {
                     ctx.setFillColor(curCG)
                     // a "1" reads off-centre (the eye follows its stem): nudge the dot right
                     let nudge: CGFloat = text == "1" ? 1 : 0
@@ -264,7 +269,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemVali
         button.image = img
         button.imagePosition = .imageOnly
         let offline = drawn?.installed == false ? "tessel is not installed" : "tessel is not running"
-        button.toolTip = state.map { "Workspace \($0.current)" } ?? offline
+        button.toolTip = state.map { $0.mode.isEmpty ? "Workspace \($0.current)" : "Workspace \($0.current), \($0.mode) mode (Escape leaves it)" } ?? offline
     }
 
     func drawLayout() {

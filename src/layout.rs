@@ -499,6 +499,13 @@ impl Tree {
         v
     }
 
+    /// The smallest area the tiles fit in (each at least its minimum, and the floor every
+    /// split gives a side).
+    #[cfg(test)]
+    pub fn min_size(&self, gap: f64, mins: &dyn Mins) -> (f64, f64) {
+        self.root.as_ref().map_or((0.0, 0.0), |r| r.min_size(gap, mins))
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.leaves().len()
