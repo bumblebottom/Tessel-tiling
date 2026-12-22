@@ -2883,3 +2883,66 @@ fn window_ids_from_another_login_mean_nothing() {
     assert!(s.model.float_override.is_empty());
     s.check(true);
 }
+
+/// macOS often reports a new window as focused a moment before the window itself can be
+/// looked up. It still counts as the last one used: the next window splits it.
+#[test]
+fn window_focused_before_it_is_known_is_split_next() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    s.run(0.2);
+    let b = s.open("b");
+    // focus is seen first, the window a few passes later
+    let hidden = s.wins.remove(0);
+    s.run(0.06);
+    s.wins.insert(0, hidden);
+    s.run(0.2);
+    let c = s.open("c");
+    s.run(0.5);
+    let area = s.area();
+    assert!(s.frame(a).h > area.h * 0.9, "a keeps its half");
+    assert_eq!(s.frame(b).x, s.frame(c).x, "c shares b's half");
+    s.check(true);
+}
+
+/// Opening an app right after a workspace switch: macOS first focuses the app's window on
+/// a hidden workspace, which tessel undoes. The new window must get focus all the same.
+#[test]
+fn window_opened_right_after_a_switch_is_focused() {
+    for other_window_here in [false, true] {
+        let mut s = Sim::new(cfg());
+        let old = s.open("TextEdit"); // workspace 1
+        s.run(0.2);
+        s.cmd("workspace 2").unwrap();
+        s.run(1.0);
+        if other_window_here {
+            s.open("kitty");
+            s.run(1.0);
+            s.cmd("workspace 1").unwrap();
+            s.run(1.0);
+            s.cmd("workspace 2").unwrap();
+        } else {
+            s.cmd("workspace 1").unwrap();
+            s.run(1.0);
+            s.cmd("workspace 2").unwrap();
+        }
+        s.run(0.3);
+        s.focused = Some(old);
+        s.run(0.1);
+        assert_ne!(s.focused, Some(old), "the stray focus is undone");
+        let undone = s.focused;
+        let new = s.open("TextEdit");
+        s.focused = undone; // its app is no longer in front
+        s.run(0.5);
+        assert_eq!(s.focused, Some(new), "other window: {other_window_here}");
+        assert_eq!(s.model.active_ws(), 2);
+        s.check(true);
+        // much later, a window the app opens by itself doesn't take focus
+        s.focused = undone;
+        s.run(3.0);
+        s.open("TextEdit");
+        s.focused = undone;
+        s.run(0.5);
+        assert_eq!(s.focused, undone, "opened in the background");
+    }
+}

@@ -22,6 +22,9 @@ pub const STABLE: f64 = 0.06;
 /// After tessel moves focus or switches workspace, focus changes it didn't ask for don't
 /// make it follow to another workspace for this long.
 pub const SUPPRESS: f64 = 0.8;
+/// An app whose focus was undone in that time gets it after all for a window it opens
+/// within this long.
+pub const PUSHED_BACK: f64 = 2.0;
 /// Focus jumped to a window of a hidden workspace while a window here had it: wait this
 /// long before following. If the window that had focus is gone by then, it was closed and
 /// macOS merely picked another window (maybe the app's, on another workspace): stay.
@@ -244,6 +247,9 @@ pub struct Model {
     pub suppress_until: f64,
     /// Focus re-asserted during the current suppression (only once, never a loop).
     reasserted: bool,
+    /// An app whose focus was just undone that way, and until when a new window of it
+    /// still gets focus: opening that window is why the app came to the front.
+    pushed_back: Option<(i32, f64)>,
     /// Window tessel last focused on purpose (or None for "nothing").
     pub intended_focus: Option<Wid>,
     /// Deferred follow (see FOLLOW_DELAY): (window focused on a hidden workspace, the
@@ -319,6 +325,7 @@ impl Model {
             observed_focus: None,
             suppress_until: 0.0,
             reasserted: false,
+            pushed_back: None,
             intended_focus: None,
             follow: None,
             fresh: HashMap::new(),
@@ -519,6 +526,7 @@ impl Model {
     fn add_window(&mut self, info: &WinInfo) {
         let restored = self.restore.remove(&info.wid);
         let adopting = self.adopting.remove(&info.wid);
+        let is_new = self.started && restored.is_none() && !adopting;
         let mut ruled: Option<(usize, bool)> = None;
         let mut rule_matched = false;
         let ws = if let Some(r) = &restored {
@@ -602,6 +610,19 @@ impl Model {
                 self.focus_active_ws();
             } else {
                 self.quiet.insert(info.wid, self.now + 3.0);
+            }
+        } else if is_new {
+            if self.observed_focus == Some(info.wid) {
+                // focus was reported before the window was known: handle_focus won't see a
+                // change any more, so note here that it's the last one used
+                self.touch_mru(ws, info.wid);
+            } else if self
+                .pushed_back
+                .is_some_and(|(pid, until)| pid == info.pid && self.now < until)
+                && self.monitor_showing(ws).is_some()
+            {
+                self.pushed_back = None;
+                self.focus_window(info.wid);
             }
         }
     }
@@ -859,6 +880,7 @@ impl Model {
             // app): put focus back where it belongs, once
             if !self.reasserted {
                 self.reasserted = true;
+                self.pushed_back = Some((self.wins[&w].pid, self.now + PUSHED_BACK));
                 match self.intended_focus.filter(|i| self.wins.contains_key(i)) {
                     Some(i) => {
                         let pid = self.wins[&i].pid;
