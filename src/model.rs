@@ -257,8 +257,8 @@ pub struct Model {
     /// Windows a `silent` workspace rule sent away (until when): their app taking focus
     /// doesn't take you to them.
     quiet: HashMap<Wid, f64>,
-    /// New windows a (not silent) workspace rule placed this pass: you go to them after.
-    follow_rules: Vec<Wid>,
+    /// New window a (not silent) workspace rule placed this pass: you go to it after.
+    follow_rule: Option<Wid>,
     /// Windows already open on the first snapshot while their details were still pending:
     /// adopted as existing windows, not treated as newly opened for workspace rules.
     adopting: HashSet<Wid>,
@@ -319,7 +319,7 @@ impl Model {
             follow: None,
             fresh: HashMap::new(),
             quiet: HashMap::new(),
-            follow_rules: vec![],
+            follow_rule: None,
             adopting: HashSet::new(),
             last_close: f64::MIN,
             closing: HashMap::new(),
@@ -516,6 +516,7 @@ impl Model {
         let restored = self.restore.remove(&info.wid);
         let adopting = self.adopting.remove(&info.wid);
         let mut ruled: Option<(usize, bool)> = None;
+        let mut rule_matched = false;
         let ws = if let Some(r) = &restored {
             r.ws
         } else if let Some(ws) = self.departed.remove(&info.wid) {
@@ -530,6 +531,7 @@ impl Model {
         } else {
             let active = self.active_ws();
             if let Some(r) = self.cfg.ws_rule(&info.app, &info.title) {
+                rule_matched = true;
                 if r.ws != active {
                     ruled = Some((r.ws, r.silent));
                 }
@@ -578,18 +580,20 @@ impl Model {
         };
         self.wins.insert(info.wid, win);
         self.place(info.wid);
+        if rule_matched {
+            self.place_free_on_shown_monitor(info.wid, ws);
+        }
         if let Some((target_ws, silent)) = ruled {
             self.log.push(format!(
                 "window {} ({}): workspace rule, to workspace {target_ws}",
                 info.wid, info.app
             ));
-            self.place_free_on_shown_monitor(info.wid, target_ws);
             let was_focused =
                 self.observed_focus == Some(info.wid) || self.intended_focus == Some(info.wid);
             if !silent {
                 // taking you there waits until every window opening now is placed: the
                 // others belong where you were (see ingest)
-                self.follow_rules.push(info.wid);
+                self.follow_rule = Some(info.wid);
             } else if was_focused {
                 self.focus_active_ws();
             } else {
@@ -746,7 +750,7 @@ impl Model {
             }
         }
         // a rule that takes you along, once every new window is in place
-        for w in std::mem::take(&mut self.follow_rules) {
+        if let Some(w) = self.follow_rule.take() {
             if let Some(ws) = self.wins.get(&w).map(|x| x.ws) {
                 if let Some(m) = self.monitor_showing(ws) {
                     self.active_mon = m;
@@ -754,6 +758,7 @@ impl Model {
                     let mon = self.active_mon;
                     self.show_ws(ws, mon);
                 }
+                self.place_free_on_shown_monitor(w, ws);
                 self.focus_window(w);
             }
         }
@@ -828,6 +833,9 @@ impl Model {
         };
         if self.quiet.remove(&w).is_some() {
             // a silent workspace rule sent it away: its app activating doesn't take you
+            if self.focus_effect.is_some() {
+                return;
+            }
             match prev.filter(|p| {
                 self.wins
                     .get(p)
@@ -1934,6 +1942,7 @@ impl Model {
                 let mon = self.active_mon;
                 self.show_ws(ws, mon);
             }
+            self.place_free_on_shown_monitor(w, ws);
             self.focus_window(w);
         } else if was_focused {
             if let Some(mon) = self.monitor_showing(from) {

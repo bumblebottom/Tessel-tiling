@@ -2659,3 +2659,158 @@ fn workspace_rule_leaves_windows_opening_at_the_same_time() {
     assert_eq!(s.model.active_ws(), 3);
     s.check(true);
 }
+
+#[test]
+fn workspace_rule_fixed_window_hidden_active_and_send_follow_on_other_display() {
+    let ext = Monitor {
+        id: 2,
+        frame: rect(1440.0, 0.0, 1920.0, 1080.0),
+        visible: rect(1440.0, 25.0, 1920.0, 1055.0),
+    };
+    let mut c = cfg();
+    c.ws_rules = Config::parse(
+        "workspace 3 app ^CalcHidden$\n\
+         workspace 2 app ^CalcActive$\n",
+    )
+    .0
+    .ws_rules;
+    let mut s = Sim::with_monitors(c, vec![mbp(), ext.clone()]);
+    let _a = s.open("a");
+    s.run(0.3);
+    let b = s.open("b");
+    s.run(0.3);
+    s.cmd("send 2 --follow").unwrap(); // active_mon = 2, showing ws 2
+    s.run(0.3);
+    assert_eq!(s.model.active_mon, 2);
+    assert_eq!(s.model.active_ws(), 2);
+
+    // 1. Non-silent rule targeting a hidden workspace (ws 3) while active_mon is 2:
+    // Fixed window opens on display 1, must move onto display 2 (not snap back to ws 1).
+    let c1 = s.open_with("CalcHidden", |w| {
+        w.kind = Kind::Fixed;
+        w.frame = rect(200.0, 200.0, 300.0, 400.0);
+    });
+    s.run(0.6);
+    assert_eq!(s.model.wins[&c1].ws, 3, "snapped back to display 1's workspace");
+    assert_eq!(s.model.shown[&2], 3);
+    assert!(ext.frame.contains(s.frame(c1).center()), "not moved onto display 2: {:?}", s.frame(c1));
+
+    // Switch display 2 back to ws 2.
+    s.cmd("workspace 2").unwrap();
+    s.run(0.3);
+    assert_eq!(s.model.active_mon, 2);
+    assert_eq!(s.model.active_ws(), 2);
+
+    // 2. Rule targeting the currently active workspace (ws 2 on display 2):
+    // Fixed window opens on display 1, must still move onto display 2.
+    let c2 = s.open_with("CalcActive", |w| {
+        w.kind = Kind::Fixed;
+        w.frame = rect(200.0, 200.0, 300.0, 400.0);
+    });
+    s.run(0.6);
+    assert_eq!(s.model.wins[&c2].ws, 2, "snapped to ws 1 despite rule targeting ws 2");
+    assert!(ext.frame.contains(s.frame(c2).center()), "not moved onto display 2: {:?}", s.frame(c2));
+
+    // 3. `send <hidden ws> --follow` on a free window currently on display 1 while active_mon is 2.
+    let c3 = s.open_with("PlainCalc", |w| {
+        w.kind = Kind::Fixed;
+        w.frame = rect(200.0, 200.0, 300.0, 400.0);
+    });
+    s.run(0.5);
+    assert_eq!(s.model.wins[&c3].ws, 1); // no rule -> track_free_windows keeps it on display 1
+    s.focused = Some(b);
+    s.run(0.2);
+    assert_eq!(s.model.active_mon, 2);
+    let fx = s.model.command(&s.snapshot(), &["send", "4", "--follow"], Some(c3));
+    assert!(fx.0.is_ok());
+    s.apply(fx.1);
+    s.run(0.6);
+    assert_eq!(s.model.wins[&c3].ws, 4, "send --follow free window snapped back to ws 1");
+    assert!(ext.frame.contains(s.frame(c3).center()), "not moved onto display 2: {:?}", s.frame(c3));
+    s.check(true);
+}
+
+#[test]
+fn workspace_rule_multiple_following_rules_preserve_prev_ws_and_other_display() {
+    // Single display: two following rules in one pass must keep prev_ws as the workspace you left.
+    let mut s = ruled("workspace 3 app ^Slack$\nworkspace 5 app ^Discord$\n");
+    let _k = s.open("kitty");
+    s.run(0.3);
+    let sl = s.open("Slack");
+    let dc = s.open("Discord");
+    s.run(1.0);
+    assert_eq!(s.model.wins[&sl].ws, 3);
+    assert_eq!(s.model.wins[&dc].ws, 5);
+    assert_eq!(s.model.active_ws(), 5);
+    assert_eq!(s.model.prev_ws, Some(1), "intermediate follow_rule corrupted prev_ws");
+    s.cmd("workspace back").unwrap();
+    s.run(0.5);
+    assert_eq!(s.model.active_ws(), 1);
+    s.check(true);
+
+    // Two displays: display 1 shows ws 1 (active), display 2 shows ws 3.
+    // Opening Slack (ws 3) and Discord (ws 5) together must not replace ws 3 on display 2 with ws 5.
+    let ext = Monitor {
+        id: 2,
+        frame: rect(1440.0, 0.0, 1920.0, 1080.0),
+        visible: rect(1440.0, 25.0, 1920.0, 1055.0),
+    };
+    let mut c = cfg();
+    c.ws_rules = Config::parse("workspace 3 app ^Slack$\nworkspace 5 app ^Discord$\n").0.ws_rules;
+    let mut s = Sim::with_monitors(c, vec![mbp(), ext]);
+    let a = s.open("a");
+    s.run(0.3);
+    s.cmd("workspace 2").unwrap(); // active_mon = 2
+    s.cmd("workspace 3").unwrap(); // display 2 now shows ws 3
+    s.run(0.3);
+    s.focused = Some(a);
+    s.run(0.2);
+    assert_eq!(s.model.active_mon, 1);
+    assert_eq!(s.model.shown[&1], 1);
+    assert_eq!(s.model.shown[&2], 3);
+
+    let sl = s.open("Slack");
+    let dc = s.open("Discord");
+    s.run(1.0);
+    assert_eq!(s.model.wins[&sl].ws, 3);
+    assert_eq!(s.model.wins[&dc].ws, 5);
+    assert_eq!(s.model.shown[&2], 3, "display 2's ws 3 was clobbered by Discord's rule");
+    assert_eq!(s.model.shown[&1], 5, "Discord should show on active display 1");
+    assert_eq!(s.focused, Some(dc));
+    s.check(true);
+}
+
+#[test]
+fn workspace_rule_silent_and_following_same_pass_on_two_displays() {
+    let ext = Monitor {
+        id: 2,
+        frame: rect(1440.0, 0.0, 1920.0, 1080.0),
+        visible: rect(1440.0, 25.0, 1920.0, 1055.0),
+    };
+    let mut c = cfg();
+    c.ws_rules = Config::parse(
+        "workspace 2 app ^Slack$\n\
+         workspace 4 silent app ^Music$\n",
+    )
+    .0
+    .ws_rules;
+    let mut s = Sim::with_monitors(c, vec![mbp(), ext]);
+    let a = s.open("a");
+    s.run(0.3);
+    assert_eq!(s.model.active_mon, 1);
+    assert_eq!(s.model.shown[&1], 1);
+    assert_eq!(s.model.shown[&2], 2);
+
+    // Same pass: Slack (following -> ws 2 on display 2) and Music (silent -> ws 4),
+    // with macOS focusing Music last. Music's quiet handling must not clobber Slack's focus.
+    let sl = s.open("Slack");
+    let m = s.open("Music");
+    assert_eq!(s.focused, Some(m));
+    s.run(1.0);
+    assert_eq!(s.model.wins[&sl].ws, 2);
+    assert_eq!(s.model.wins[&m].ws, 4);
+    assert_eq!(s.model.active_mon, 2, "silent rule pulled active_mon back to display 1");
+    assert_eq!(s.focused, Some(sl), "silent rule clobbered following rule's focus");
+    assert_ne!(s.focused, Some(a));
+    s.check(true);
+}
