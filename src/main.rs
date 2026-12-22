@@ -38,6 +38,20 @@ pub fn log(msg: impl AsRef<str>) {
     eprintln!("[{t:.3}] {}", msg.as_ref());
 }
 
+/// An action being timed, from the key press (or command) until its windows have moved.
+struct Timing {
+    what: String,
+    /// A workspace switch (logged when slow).
+    ws: Option<usize>,
+    t0: f64,
+    /// key press until the main loop took it
+    queued: f64,
+    /// reading the screen (snapshot)
+    snap: f64,
+    /// the model working out what to do
+    decided: f64,
+}
+
 struct Daemon {
     model: model::Model,
     plat: platform::Platform,
@@ -49,7 +63,9 @@ struct Daemon {
     listed_buf: String,
     ffm_last: Option<layout::Wid>,
     /// A workspace switch being timed: (target, when the key was pressed or the command came).
-    timing: Option<(usize, f64)>,
+    timing: Option<Timing>,
+    /// The last actions' timings, for `tessel perf`.
+    perf: std::collections::VecDeque<String>,
     /// The config file as last loaded (modified time, size), a change seen but not yet
     /// loaded (reloaded once it stops changing), and when it was last checked.
     cfg_stamp: Option<(std::time::SystemTime, u64)>,
@@ -179,12 +195,13 @@ impl Daemon {
             } else {
                 TICK_IDLE
             };
-            unsafe {
-                CFRunLoopTimerSetNextFireDate(
-                    t as CFRunLoopTimerRef,
-                    CFAbsoluteTimeGetCurrent() + dt,
-                )
-            };
+            let cf_now = unsafe { CFAbsoluteTimeGetCurrent() };
+            let mut next = cf_now + dt;
+            // a window the app didn't list yet is looked up again right when it's due
+            if let Some(at) = self.plat.next_retry_at() {
+                next = next.min(cf_now + (at - ax::now()).max(0.002));
+            }
+            unsafe { CFRunLoopTimerSetNextFireDate(t as CFRunLoopTimerRef, next) };
         }
     }
 
@@ -247,6 +264,16 @@ impl Daemon {
                 let n = before - self.model.cfg.binds.len();
                 return if n == 0 { Err("no such binding".into()) } else { Ok(format!("removed {n}\n")) };
             }
+            Some("perf") => {
+                let mut out = String::from(
+                    "recent actions (total from key press until the last window moved):\n",
+                );
+                for l in &self.perf {
+                    out += l;
+                    out.push('\n');
+                }
+                return Ok(out);
+            }
             Some("debug") => {
                 let w: layout::Wid = args
                     .get(1)
@@ -256,17 +283,31 @@ impl Daemon {
             }
             _ => {}
         }
-        let started = key_at.unwrap_or_else(ax::now);
+        let t_main = ax::now();
+        let started = key_at.unwrap_or(t_main);
         let is_ws = matches!(args.first().copied(), Some("workspace" | "desktop"));
+        let timed = !matches!(args.first().copied(), Some("query" | "workspaces" | "desktops" | "reload"));
         // the focused window as of now (a hotkey right after a click must act on it)
         self.plat.focus_dirty = true;
         let snap = self.plat.snapshot();
+        let t_snap = ax::now();
         let before = self.model.active_ws();
         let (res, fx) = self.model.command(&snap, &args, target);
         let after = self.model.active_ws();
-        if is_ws && after != before {
+        if timed {
             self.plat.landed.clear();
-            self.timing = Some((after, started));
+            self.timing = Some(Timing {
+                what: args.join(" "),
+                ws: (is_ws && after != before).then_some(after),
+                t0: started,
+                queued: t_main - started,
+                snap: t_snap - t_main,
+                decided: 0.0,
+            });
+        }
+        let t_model = ax::now();
+        if let Some(t) = self.timing.as_mut() {
+            t.decided = t_model - t_snap;
         }
         self.after(fx, &snap);
         res
@@ -304,33 +345,48 @@ impl Daemon {
     /// Log a slow workspace switch: from the key press (or command) until the last window
     /// landed, and the slowest window.
     fn report_timing(&mut self) {
-        let Some((ws, t0)) = self.timing else {
+        let Some(t) = self.timing.as_ref() else {
             self.plat.landed.clear();
             return;
         };
         let now = ax::now();
-        if self.plat.frames_in_flight() && now - t0 < 5.0 {
+        if self.plat.frames_in_flight() && now - t.t0 < 5.0 {
             return;
         }
-        self.timing = None;
-        if now - t0 < 0.25 {
-            self.plat.landed.clear();
-            return; // only slow switches are worth a log line
-        }
+        let t = self.timing.take().unwrap();
         let landed = std::mem::take(&mut self.plat.landed);
+        let ms = |s: f64| s * 1000.0;
+        let total = now - t.t0;
         let slowest = landed
             .iter()
             .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(w, t)| {
+            .map(|(w, s, ax)| {
                 let app = self.model.wins.get(w).map_or("?", |x| x.app.as_str());
-                format!(", slowest {app} {:.0} ms", t * 1000.0)
+                format!(", slowest {app} {:.0} ms ({:.0} in AX)", ms(*s), ms(*ax))
             })
             .unwrap_or_default();
-        log(format!(
-            "slow workspace switch to {ws}: {:.0} ms, {} window moves{slowest}",
-            (now - t0) * 1000.0,
+        let line = format!(
+            "{:>5.0} ms  {}: key->tessel {:.1}, look {:.1}, decide {:.1}, {} window moves{slowest}",
+            ms(total),
+            t.what,
+            ms(t.queued),
+            ms(t.snap),
+            ms(t.decided),
             landed.len()
-        ));
+        );
+        if self.perf.len() >= 40 {
+            self.perf.pop_front();
+        }
+        self.perf.push_back(line);
+        if let Some(ws) = t.ws {
+            if total >= 0.25 {
+                log(format!(
+                    "slow workspace switch to {ws}: {:.0} ms, {} window moves{slowest}",
+                    ms(total),
+                    landed.len()
+                ));
+            }
+        }
     }
 
     /// Focus follows mouse (debounced pointer position).
@@ -386,7 +442,11 @@ extern "C" fn ax_callback(
         "AXWindowCreated" if !el.is_null() => {
             let mut pid = 0;
             unsafe { AXUIElementGetPid(el, &mut pid) };
-            with_d(|d| d.plat.retry_app(pid));
+            // look at the new window right away, from the element the app handed us
+            with_d(|d| {
+                d.busy_until = d.busy_until.max(ax::now() + 1.0);
+                d.plat.inspect_element(pid, el);
+            });
         }
         "AXUIElementDestroyed" | "AXWindowMiniaturized" => {
             with_d(|d| {
@@ -650,6 +710,7 @@ fn daemon() {
             listed_buf: String::new(),
             ffm_last: None,
             timing: None,
+            perf: std::collections::VecDeque::new(),
             cfg_stamp: config_stamp(),
             cfg_changed: None,
             cfg_checked: 0.0,

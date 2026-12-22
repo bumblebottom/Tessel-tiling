@@ -14,8 +14,9 @@ use crate::model::{Effect, Kind, Monitor, Snapshot, WinInfo};
 use crate::sky;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 extern "C" {
     fn tessel_screens(ids: *mut u32, frames: *mut f64, visible: *mut f64, max: i32) -> i32;
@@ -74,17 +75,62 @@ impl Drop for LiftGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FramePlan {
+    Pos,
+    Size,
+    PosThenSize,
+    SizeThenPos,
+    SizePosSize,
+}
+
+/// Choose the minimal safe sequence of AXPosition / AXSize calls to move a window from
+/// `cur` to `target`. Avoids redundant AXSize calls (which trigger full app relayouts)
+/// when size or origin is unchanged, or when a 2-step order cannot clamp against a screen edge.
+fn frame_plan(cur: Option<Rect>, target: Rect, resize: bool, cur_on_screen: bool) -> FramePlan {
+    if !resize {
+        return FramePlan::Pos;
+    }
+    let Some(cur) = cur else {
+        return FramePlan::SizePosSize;
+    };
+    let need_pos = !cur.same_origin(&target, 0.25);
+    let need_size = !cur.same_size(&target, 0.25);
+    match (need_pos, need_size) {
+        (true, false) => FramePlan::Pos,
+        (false, true) => FramePlan::Size,
+        (false, false) => FramePlan::PosThenSize,
+        (true, true) => {
+            // Growing/same on both axes: moving first places (target.origin, cur.size)
+            // completely inside target (on screen), so neither call clamps.
+            if target.w >= cur.w - 0.25 && target.h >= cur.h - 0.25 {
+                FramePlan::PosThenSize
+            // Shrinking/same on both axes while on screen: shrinking first stays inside
+            // cur (on screen), then moving puts it at target without clamping.
+            } else if cur_on_screen && target.w <= cur.w + 0.25 && target.h <= cur.h + 0.25 {
+                FramePlan::SizeThenPos
+            } else {
+                // Mixed grow+shrink across axes, or shrinking from a hidden corner:
+                // keep the conservative 3-step sequence.
+                FramePlan::SizePosSize
+            }
+        }
+    }
+}
+
 enum Job {
     /// Create the app's observer (app-level notifications) and watch already-resolved windows.
     Observe(AXObserverCallback, Vec<Cf>),
     /// Find these windows' AX elements and details (window server frames, for apps
     /// whose elements don't tell their window id).
     Resolve(Vec<(Wid, CGRect)>),
+    /// Inspect an AX element handed to us directly by AXWindowCreated (skips AXWindows).
+    Inspect(Cf),
     Frame {
         wid: Wid,
         el: Cf,
         rect: CGRect,
-        resize: bool,
+        plan: FramePlan,
         seq: u64,
     },
     Raise(Cf),
@@ -117,7 +163,8 @@ pub enum Msg {
     Stale(Wid),
     Title(Wid, String),
     /// A frame job finished (or was superseded): (window, its sequence number).
-    Applied(Wid, u64),
+    /// A frame was applied: window, sequence number, seconds spent in AX calls.
+    Applied(Wid, u64, f64),
 }
 
 static OUTBOX: Mutex<Vec<Msg>> = Mutex::new(Vec::new());
@@ -135,32 +182,95 @@ pub fn has_messages() -> bool {
     !OUTBOX.lock().unwrap().is_empty()
 }
 
+const EUI_RESTORE_DELAY: Duration = Duration::from_millis(200);
+const EUI_RECHECK_SECS: f64 = 30.0;
+
+fn probe_eui(app: &Cf, eui: &mut Option<bool>, eui_checked: &mut f64) {
+    match ax::attr_bool_result(app, "AXEnhancedUserInterface") {
+        Ok(v) => {
+            *eui = Some(v == Some(true));
+            *eui_checked = ax::now();
+        }
+        Err(e) if e == kAXErrorCannotComplete => {} // timed out; retry later
+        Err(_) => {
+            // attribute unsupported or unset: off
+            *eui = Some(false);
+            *eui_checked = ax::now();
+        }
+    }
+}
+
 fn worker(pid: i32, rx: Receiver<Job>) {
     let app = ax::app(pid);
     let mut obs: Option<Cf> = None;
-    while let Ok(first) = rx.recv() {
-        // drain what is queued; the newest frame per window wins, order kept otherwise
+    let mut eui: Option<bool> = None;
+    let mut eui_checked: f64 = 0.0;
+    let mut eui_restore_at: Option<Instant> = None;
+    loop {
+        let first = match eui_restore_at {
+            Some(deadline) => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(j) => j,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if !ax::is_slow(pid) {
+                            ax::set_bool(&app, "AXEnhancedUserInterface", true);
+                        }
+                        eui_restore_at = None;
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match rx.recv() {
+                Ok(j) => j,
+                Err(_) => break,
+            },
+        };
+        // drain what is queued; newest frame/title per window wins, and background title
+        // refreshes run after latency-critical jobs
         let mut batch = vec![first];
         while let Ok(j) = rx.try_recv() {
-            if let Job::Frame { wid, .. } = &j {
-                let w = *wid;
-                // superseded by a newer frame (main thread already overwrote inflight seq)
-                batch.retain(|b| !matches!(b, Job::Frame { wid, .. } if *wid == w));
+            match &j {
+                Job::Frame { wid, .. } => {
+                    let w = *wid;
+                    // superseded by a newer frame (main thread already overwrote inflight seq)
+                    batch.retain(|b| !matches!(b, Job::Frame { wid, .. } if *wid == w));
+                }
+                Job::Title(wid, _) => {
+                    let w = *wid;
+                    batch.retain(|b| !matches!(b, Job::Title(tw, _) if *tw == w));
+                }
+                _ => {}
             }
             batch.push(j);
         }
-        let frames = batch
-            .iter()
-            .filter(|j| matches!(j, Job::Frame { .. }))
-            .count();
+        if batch.len() > 1 {
+            let mut titles = vec![];
+            let mut urgent = Vec::with_capacity(batch.len());
+            for j in batch {
+                if matches!(j, Job::Title(..)) {
+                    titles.push(j);
+                } else {
+                    urgent.push(j);
+                }
+            }
+            urgent.extend(titles);
+            batch = urgent;
+        }
+        let has_frames = batch.iter().any(|j| matches!(j, Job::Frame { .. }));
         // Chromium/Electron apps (and any app while an assistive tool is running) animate
         // or delay frame changes while "enhanced user interface" is on: switch it off
-        // around our changes, as every macOS tiler does
-        let enhanced = frames > 0
-            && !ax::is_slow(pid)
-            && ax::attr_bool(&app, "AXEnhancedUserInterface") == Some(true);
-        if enhanced {
-            ax::set_bool(&app, "AXEnhancedUserInterface", false);
+        // around our changes, as every macOS tiler does. Cache the off state so normal
+        // apps pay 0 AX calls per batch, and debounce restoring it across rapid bursts.
+        if has_frames && !ax::is_slow(pid) && eui_restore_at.is_none() {
+            if eui.is_none() || eui == Some(true) {
+                probe_eui(&app, &mut eui, &mut eui_checked);
+            }
+            if eui == Some(true) {
+                ax::set_bool(&app, "AXEnhancedUserInterface", false);
+                eui_restore_at = Some(Instant::now() + EUI_RESTORE_DELAY);
+            }
         }
         for job in batch {
             match job {
@@ -174,37 +284,66 @@ fn worker(pid: i32, rx: Receiver<Job>) {
                         }
                     }
                     post(Msg::Observer(pid, obs.is_some()));
+                    if eui.is_none() && !ax::is_slow(pid) {
+                        probe_eui(&app, &mut eui, &mut eui_checked);
+                    }
                 }
                 Job::Resolve(wanted) => resolve(pid, &app, obs.as_ref(), wanted),
+                Job::Inspect(el) => {
+                    if !ax::is_slow(pid) {
+                        if let Some(wid) = ax::window_id(&el) {
+                            resolve_one(pid, obs.as_ref(), wid, el);
+                        }
+                    }
+                }
                 Job::Frame {
                     wid,
                     el,
                     rect,
-                    resize,
+                    plan,
                     seq,
                 } => {
                     if ax::is_slow(pid) {
-                        post(Msg::Applied(wid, seq));
+                        post(Msg::Applied(wid, seq, 0.0));
                         continue; // the main loop notices the frame didn't land and retries
                     }
                     let fatal =
                         |e: AXError| e == kAXErrorInvalidUIElement || e == kAXErrorCannotComplete;
-                    // size, position, size: an app may clamp the size against the screen
-                    // edge at the old position
-                    let mut err = kAXErrorSuccess;
-                    if resize {
-                        err = ax::set_size(&el, rect.size);
-                    }
-                    if !fatal(err) {
-                        err = ax::set_position(&el, rect.origin);
-                        if resize && !fatal(err) {
-                            err = ax::set_size(&el, rect.size);
+                    let t_ax = ax::now();
+                    let err = match plan {
+                        FramePlan::Pos => ax::set_position(&el, rect.origin),
+                        FramePlan::Size => ax::set_size(&el, rect.size),
+                        FramePlan::PosThenSize => {
+                            let e = ax::set_position(&el, rect.origin);
+                            if !fatal(e) {
+                                ax::set_size(&el, rect.size)
+                            } else {
+                                e
+                            }
                         }
-                    }
+                        FramePlan::SizeThenPos => {
+                            let e = ax::set_size(&el, rect.size);
+                            if !fatal(e) {
+                                ax::set_position(&el, rect.origin)
+                            } else {
+                                e
+                            }
+                        }
+                        FramePlan::SizePosSize => {
+                            let mut e = ax::set_size(&el, rect.size);
+                            if !fatal(e) {
+                                e = ax::set_position(&el, rect.origin);
+                                if !fatal(e) {
+                                    e = ax::set_size(&el, rect.size);
+                                }
+                            }
+                            e
+                        }
+                    };
                     if err == kAXErrorInvalidUIElement {
                         post(Msg::Stale(wid));
                     }
-                    post(Msg::Applied(wid, seq));
+                    post(Msg::Applied(wid, seq, ax::now() - t_ax));
                 }
                 Job::Raise(el) => {
                     if !ax::is_slow(pid) {
@@ -237,12 +376,50 @@ fn worker(pid: i32, rx: Receiver<Job>) {
                 }
             }
         }
-        if enhanced {
-            ax::set_bool(&app, "AXEnhancedUserInterface", true);
+        if has_frames {
+            if eui_restore_at.is_some() {
+                eui_restore_at = Some(Instant::now() + EUI_RESTORE_DELAY);
+            } else if eui == Some(false)
+                && !ax::is_slow(pid)
+                && ax::now() - eui_checked > EUI_RECHECK_SECS
+            {
+                // Periodic lazy re-check off the critical path (after Msg::Applied).
+                probe_eui(&app, &mut eui, &mut eui_checked);
+            }
         }
+    }
+    if eui_restore_at.is_some() && !ax::is_slow(pid) {
+        ax::set_bool(&app, "AXEnhancedUserInterface", true);
     }
     if let Some(o) = obs {
         ax::unobserve(&o);
+    }
+}
+
+fn resolve_one(pid: i32, obs: Option<&Cf>, wid: Wid, el: Cf) {
+    let [role, subrole, title] = ax::attrs_strings(&el, &["AXRole", "AXSubrole", "AXTitle"]);
+    let managed_role = role == "AXWindow"
+        && matches!(
+            subrole.as_str(),
+            "AXStandardWindow" | "AXDialog" | "AXSystemDialog" | "AXFloatingWindow"
+        );
+    let resizable = if managed_role {
+        ax::settable(&el, "AXSize")
+    } else {
+        false
+    };
+    let watch_el = managed_role.then(|| el.clone());
+    post(Msg::Resolved {
+        pid,
+        wid,
+        el,
+        role,
+        subrole,
+        title,
+        resizable,
+    });
+    if let (Some(o), Some(wel)) = (obs, watch_el) {
+        ax::watch_window(o, &wel);
     }
 }
 
@@ -308,22 +485,7 @@ fn resolve(pid: i32, app: &Cf, obs: Option<&Cf>, wanted_frames: Vec<(Wid, CGRect
         }
     }
     for (wid, el) in found {
-        let role = ax::attr_string(&el, "AXRole").unwrap_or_default();
-        let subrole = ax::attr_string(&el, "AXSubrole").unwrap_or_default();
-        let title = ax::attr_string(&el, "AXTitle").unwrap_or_default();
-        let resizable = ax::settable(&el, "AXSize");
-        if let Some(o) = obs {
-            ax::watch_window(o, &el);
-        }
-        post(Msg::Resolved {
-            pid,
-            wid,
-            el,
-            role,
-            subrole,
-            title,
-            resizable,
-        });
+        resolve_one(pid, obs, wid, el);
     }
     if !missing.is_empty() {
         if dbg {
@@ -351,6 +513,9 @@ pub struct PWin {
     pub el: Cf,
     pub title: String,
     pub kind: Kind,
+    /// Its frame as the window server reported it in the last snapshot (picks the
+    /// fewest AX calls for the next move).
+    pub bounds: Option<CGRect>,
 }
 
 pub struct Platform {
@@ -364,6 +529,8 @@ pub struct Platform {
     ignored: HashSet<Wid>,
     pid_of: HashMap<Wid, i32>,
     last_spaces: Vec<u64>,
+    /// The displays as of the last snapshot.
+    monitors_cache: Vec<Monitor>,
     pub focused: Option<Wid>,
     pub focus_dirty: bool,
     last_focus_read: f64,
@@ -377,7 +544,8 @@ pub struct Platform {
     inflight: HashMap<Wid, u64>,
     /// When each in-flight frame was sent, and how long landed ones took (timing log).
     sent_at: HashMap<Wid, f64>,
-    pub landed: Vec<(Wid, f64)>,
+    /// (window, seconds from sent to applied, seconds of that in AX calls)
+    pub landed: Vec<(Wid, f64, f64)>,
     seq: u64,
     /// Testing: manage only this app's windows and never touch focus elsewhere
     /// (TESSEL_SANDBOX_PID), so a dev daemon can run next to the real setup.
@@ -394,6 +562,7 @@ impl Platform {
             ignored: HashSet::new(),
             pid_of: HashMap::new(),
             last_spaces: vec![],
+            monitors_cache: vec![],
             focused: None,
             focus_dirty: true,
             last_focus_read: 0.0,
@@ -530,6 +699,7 @@ impl Platform {
                             el,
                             title,
                             kind,
+                            bounds: None,
                         },
                     );
                 }
@@ -540,11 +710,11 @@ impl Platform {
                         // a new window is often listed by the window server a moment before
                         // its app lists it: retry soon, then back off
                         let wait = match tries {
-                            1 => 0.03,
-                            2 => 0.08,
-                            3 => 0.2,
-                            4 => 0.5,
-                            5 => 1.5,
+                            1 => 0.015,
+                            2 => 0.04,
+                            3 => 0.1,
+                            4 => 0.3,
+                            5 => 1.0,
                             _ => 5.0,
                         };
                         self.not_found.insert(w, (t + wait, tries));
@@ -556,12 +726,12 @@ impl Platform {
                     ));
                     self.wins.remove(&w);
                 }
-                Msg::Applied(w, seq) => {
+                Msg::Applied(w, seq, ax_time) => {
                     if self.inflight.get(&w) == Some(&seq) {
                         self.inflight.remove(&w);
                         if let Some(t) = self.sent_at.remove(&w) {
                             if self.landed.len() < 256 {
-                                self.landed.push((w, ax::now() - t));
+                                self.landed.push((w, ax::now() - t, ax_time));
                             }
                         }
                     }
@@ -573,6 +743,14 @@ impl Platform {
                 }
             }
         }
+    }
+
+    /// Earliest pending resolve-retry deadline, so the timer wakes right on time.
+    pub fn next_retry_at(&self) -> Option<f64> {
+        self.not_found
+            .values()
+            .map(|&(at, _)| at)
+            .min_by(f64::total_cmp)
     }
 
     /// Which of our windows an AX element is (for notifications about dying windows,
@@ -591,6 +769,29 @@ impl Platform {
             .iter()
             .find(|(_, x)| x.pid == pid && unsafe { CFEqual(x.el.0, el) } != 0)
             .map(|(&w, _)| w)
+    }
+
+    /// AXWindowCreated gave us the new window's AX element directly: inspect it on the
+    /// worker thread immediately (skips waiting for snapshot + AXWindows).
+    pub fn inspect_element(&mut self, pid: i32, el: AXUIElementRef) {
+        if pid <= 0 || pid == self.self_pid || self.sandbox.is_some_and(|s| s != pid) || el.is_null()
+        {
+            return;
+        }
+        self.retry_app(pid);
+        let mut wid = 0u32;
+        if unsafe { _AXUIElementGetWindow(el, &mut wid) } == kAXErrorSuccess && wid != 0 {
+            if self.wins.contains_key(&wid) || self.ignored.contains(&wid) {
+                return;
+            }
+            self.pid_of.insert(wid, pid);
+            self.resolving.insert(wid, ax::now());
+        }
+        if let Some(retained) = Cf::retain(el) {
+            if !self.send(pid, Job::Inspect(retained)) && wid != 0 {
+                self.resolving.remove(&wid);
+            }
+        }
     }
 
     /// The app announced a new window: look up its unresolved windows again now.
@@ -711,10 +912,11 @@ impl Platform {
             if pid == self.self_pid || self.sandbox.is_some_and(|s| s != pid) {
                 continue;
             }
-            if let Some(x) = self.wins.get(&wid) {
+            if let Some(x) = self.wins.get_mut(&wid) {
                 let Some(b) = sky::window_bounds(wid) else {
                     continue;
                 };
+                x.bounds = Some(b);
                 let app = self
                     .apps
                     .get(&pid)
@@ -767,10 +969,11 @@ impl Platform {
         if self.sandbox.is_some() && self.focused.is_some_and(|f| !self.wins.contains_key(&f)) {
             self.focused = None;
         }
+        self.monitors_cache = monitors();
         let m = sky::mouse_location();
         Snapshot {
             now: t,
-            monitors: monitors(),
+            monitors: self.monitors_cache.clone(),
             windows,
             pending,
             focused: self.focused,
@@ -850,9 +1053,24 @@ impl Platform {
                     rect,
                     resize,
                 } => {
-                    let Some(el) = self.wins.get(&wid).map(|x| x.el.clone()) else {
+                    let Some(x) = self.wins.get(&wid) else {
                         continue;
                     };
+                    let el = x.el.clone();
+                    // the frame it has now, unless a move is still on its way
+                    let cur = (!self.inflight.contains_key(&wid))
+                        .then_some(x.bounds)
+                        .flatten()
+                        .map(to_rect);
+                    let cur_on_screen = cur.is_some_and(|c| {
+                        let area = c.w.max(1.0) * c.h.max(1.0);
+                        self.monitors_cache
+                            .iter()
+                            .map(|m| c.overlap_area(&m.frame))
+                            .sum::<f64>()
+                            >= area * 0.5
+                    });
+                    let plan = frame_plan(cur, rect, resize, cur_on_screen);
                     let r = CGRect {
                         origin: CGPoint {
                             x: rect.x,
@@ -871,7 +1089,7 @@ impl Platform {
                             wid,
                             el,
                             rect: r,
-                            resize,
+                            plan,
                             seq,
                         },
                     ) {
@@ -1054,4 +1272,78 @@ pub fn rescue() -> usize {
         }
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_plan_picks_minimal_safe_ax_calls() {
+        let tile_l = rect(10.0, 43.0, 705.0, 879.0);
+        let tile_r = rect(725.0, 43.0, 705.0, 879.0);
+        let full = rect(10.0, 43.0, 1420.0, 879.0);
+        let corner = rect(1439.0, 931.0, 705.0, 879.0);
+
+        // Hide never resizes
+        assert_eq!(frame_plan(Some(tile_l), corner, false, true), FramePlan::Pos);
+        assert_eq!(frame_plan(None, corner, false, false), FramePlan::Pos);
+
+        // Unknown / in-flight current frame uses the conservative 3-step sequence
+        assert_eq!(frame_plan(None, tile_r, true, true), FramePlan::SizePosSize);
+
+        // Unchanged size (workspace unhide or equal-tile swap): position only (1 AX call)
+        assert_eq!(frame_plan(Some(corner), tile_l, true, false), FramePlan::Pos);
+        assert_eq!(frame_plan(Some(tile_l), tile_r, true, true), FramePlan::Pos);
+
+        // Unchanged origin (left tile resize or split): size only (1 AX call)
+        assert_eq!(
+            frame_plan(Some(tile_l), rect(10.0, 43.0, 745.0, 879.0), true, true),
+            FramePlan::Size
+        );
+        assert_eq!(
+            frame_plan(Some(full), tile_l, true, true),
+            FramePlan::Size
+        );
+
+        // Growing/same on both axes + moved origin (zoom right tile, or unhide + grow):
+        // move first, then resize (2 AX calls, 1 set_size)
+        assert_eq!(
+            frame_plan(Some(tile_r), full, true, true),
+            FramePlan::PosThenSize
+        );
+        assert_eq!(
+            frame_plan(Some(corner), full, true, false),
+            FramePlan::PosThenSize
+        );
+
+        // Shrinking/same on both axes while on screen: shrink first, then move
+        assert_eq!(
+            frame_plan(Some(full), tile_r, true, true),
+            FramePlan::SizeThenPos
+        );
+        // Shrinking from off-screen corner stays conservative
+        assert_eq!(
+            frame_plan(Some(rect(1439.0, 931.0, 1420.0, 879.0)), tile_r, true, false),
+            FramePlan::SizePosSize
+        );
+
+        // Mixed grow + shrink across axes (e.g. horizontal split -> vertical split)
+        let bottom = rect(10.0, 487.0, 1420.0, 434.0);
+        assert_eq!(
+            frame_plan(Some(bottom), tile_r, true, true),
+            FramePlan::SizePosSize
+        );
+
+        // Sub-pixel drift where max_x exceeds 0.5 slack is never treated as a no-op
+        assert_eq!(
+            frame_plan(
+                Some(rect(10.3, 43.0, 705.3, 879.0)),
+                tile_l,
+                true,
+                true
+            ),
+            FramePlan::SizeThenPos
+        );
+    }
 }

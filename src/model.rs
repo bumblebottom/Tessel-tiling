@@ -1248,13 +1248,23 @@ impl Model {
         let mut sends: Vec<(Wid, Rect, bool)> = vec![];
         let mut log = vec![];
         let mut ids: Vec<Wid> = self.wins.keys().copied().collect();
-        // shown windows first, then hidden ones: a workspace switch brings the new
-        // windows in before the old ones leave (no flash of an empty desktop)
+        // shown windows first (the focused / target window before the rest), then hidden
+        // ones: brings the visible change in before old windows leave, and prioritizes
+        // the active window when several share one app worker
+        let focus_w = match self.focus_effect {
+            Some(Effect::Focus { wid, .. } | Effect::FocusNoRaise { wid, .. }) => Some(wid),
+            _ => self.focused().or(self.intended_focus),
+        };
         ids.sort_by_key(|w| {
-            (
-                self.wins[w].goal.is_some_and(|g| g.kind == GoalKind::Hide),
-                *w,
-            )
+            let hide = self.wins[w].goal.is_some_and(|g| g.kind == GoalKind::Hide);
+            let prio = if hide {
+                2u8
+            } else if Some(*w) == focus_w {
+                0
+            } else {
+                1
+            };
+            (prio, *w)
         });
         for w in ids {
             let win = self.wins.get_mut(&w).unwrap();
@@ -1414,17 +1424,29 @@ impl Model {
             }
         }
         let active = self.active_ws();
-        if self.last_active_ws.is_some_and(|a| a != active) {
-            if let Some(cmd) = &self.cfg.on_workspace_change {
-                self.effects.push(Effect::Hook(cmd.clone()));
-            }
-        }
+        let hook = if self.last_active_ws.is_some_and(|a| a != active) {
+            self.cfg.on_workspace_change.clone()
+        } else {
+            None
+        };
         self.last_active_ws = Some(active);
         if self.focus_effect.is_none() && !mouse_down {
             self.keep_floats_on_top();
         }
         if let Some(f) = self.focus_effect.take() {
-            self.effects.push(f);
+            // place focus right after shown frames and before hide frames: wakes all shown
+            // workers first, then focuses/raises immediately without queuing behind hides
+            let pos = self
+                .effects
+                .iter()
+                .position(|e| {
+                    matches!(e, Effect::Frame { wid, .. } if self.wins.get(wid).is_some_and(|x| x.hidden))
+                })
+                .unwrap_or(self.effects.len());
+            self.effects.insert(pos, f);
+        }
+        if let Some(cmd) = hook {
+            self.effects.push(Effect::Hook(cmd));
         }
         std::mem::take(&mut self.effects)
     }

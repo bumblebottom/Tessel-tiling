@@ -180,6 +180,12 @@ extern "C" {
         attr: CFStringRef,
         out: *mut CFTypeRef,
     ) -> AXError;
+    pub fn AXUIElementCopyMultipleAttributeValues(
+        el: AXUIElementRef,
+        attrs: CFArrayRef,
+        options: u32,
+        out: *mut CFArrayRef,
+    ) -> AXError;
     pub fn AXUIElementSetAttributeValue(
         el: AXUIElementRef,
         attr: CFStringRef,

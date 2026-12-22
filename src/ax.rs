@@ -131,8 +131,31 @@ pub fn attr_string(el: &Cf, name: &str) -> Option<String> {
     attr(el, name).and_then(|v| cf::to_string(v.0))
 }
 
-pub fn attr_bool(el: &Cf, name: &str) -> Option<bool> {
-    attr(el, name).and_then(|v| cf::bool_value(v.0))
+/// Fetch several string attributes in a single AX IPC round-trip (falls back to
+/// individual queries if the app rejects the bulk call).
+pub fn attrs_strings<const N: usize>(el: &Cf, names: &[&str; N]) -> [String; N] {
+    let cf_names: Vec<Cf> = names.iter().map(|n| cf::string(n)).collect();
+    let arr = cf::array(&cf_names);
+    let mut out: CFArrayRef = ptr::null();
+    let err = check(el, unsafe {
+        AXUIElementCopyMultipleAttributeValues(el.0, arr.0, 0, &mut out)
+    });
+    if err == kAXErrorSuccess {
+        if let Some(vals) = Cf::own(out) {
+            let items = cf::array_items(vals.0);
+            if items.len() == N {
+                return std::array::from_fn(|i| cf::to_string(items[i]).unwrap_or_default());
+            }
+        }
+    }
+    if err == kAXErrorCannotComplete {
+        return std::array::from_fn(|_| String::new());
+    }
+    std::array::from_fn(|i| attr_string(el, names[i]).unwrap_or_default())
+}
+
+pub fn attr_bool_result(el: &Cf, name: &str) -> Result<Option<bool>, AXError> {
+    attr_result(el, name).map(|v| cf::bool_value(v.0))
 }
 
 pub fn settable(el: &Cf, name: &str) -> bool {
