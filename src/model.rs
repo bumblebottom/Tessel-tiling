@@ -257,6 +257,11 @@ pub struct Model {
     /// Windows a `silent` workspace rule sent away (until when): their app taking focus
     /// doesn't take you to them.
     quiet: HashMap<Wid, f64>,
+    /// New windows a (not silent) workspace rule placed this pass: you go to them after.
+    follow_rules: Vec<Wid>,
+    /// Windows already open on the first snapshot while their details were still pending:
+    /// adopted as existing windows, not treated as newly opened for workspace rules.
+    adopting: HashSet<Wid>,
     /// `close` asked of these windows (when): a follow decision waits until they're gone.
     closing: HashMap<Wid, f64>,
     /// `float` toggles: true = float, false = tile (beats rules and window kind).
@@ -314,6 +319,8 @@ impl Model {
             follow: None,
             fresh: HashMap::new(),
             quiet: HashMap::new(),
+            follow_rules: vec![],
+            adopting: HashSet::new(),
             last_close: f64::MIN,
             closing: HashMap::new(),
             float_override: HashMap::new(),
@@ -507,11 +514,13 @@ impl Model {
 
     fn add_window(&mut self, info: &WinInfo) {
         let restored = self.restore.remove(&info.wid);
+        let adopting = self.adopting.remove(&info.wid);
+        let mut ruled: Option<(usize, bool)> = None;
         let ws = if let Some(r) = &restored {
             r.ws
         } else if let Some(ws) = self.departed.remove(&info.wid) {
             ws
-        } else if !self.started {
+        } else if !self.started || adopting {
             // adopting existing windows: the workspace shown where the window is
             let m = self.nearest_monitor(&info.bounds);
             self.shown
@@ -519,8 +528,16 @@ impl Model {
                 .copied()
                 .unwrap_or_else(|| self.active_ws())
         } else {
-            self.fresh.insert(info.wid, self.active_ws());
-            self.active_ws()
+            let active = self.active_ws();
+            if let Some(r) = self.cfg.ws_rule(&info.app, &info.title) {
+                if r.ws != active {
+                    ruled = Some((r.ws, r.silent));
+                }
+                r.ws
+            } else {
+                self.fresh.insert(info.wid, active);
+                active
+            }
         };
         let floating = info.kind == Kind::Fixed
             || match self.float_override.get(&info.wid) {
@@ -561,7 +578,24 @@ impl Model {
         };
         self.wins.insert(info.wid, win);
         self.place(info.wid);
-        self.apply_ws_rule(info.wid);
+        if let Some((target_ws, silent)) = ruled {
+            self.log.push(format!(
+                "window {} ({}): workspace rule, to workspace {target_ws}",
+                info.wid, info.app
+            ));
+            self.place_free_on_shown_monitor(info.wid, target_ws);
+            let was_focused =
+                self.observed_focus == Some(info.wid) || self.intended_focus == Some(info.wid);
+            if !silent {
+                // taking you there waits until every window opening now is placed: the
+                // others belong where you were (see ingest)
+                self.follow_rules.push(info.wid);
+            } else if was_focused {
+                self.focus_active_ws();
+            } else {
+                self.quiet.insert(info.wid, self.now + 3.0);
+            }
+        }
     }
 
     /// `workspace <n> [silent] app/title`: a new window that matches goes to workspace n,
@@ -590,7 +624,8 @@ impl Model {
             return;
         }
         self.log.push(format!("window {w} ({}): workspace rule, to workspace {ws}", win.app));
-        if silent {
+        let was_focused = self.observed_focus == Some(w) || self.intended_focus == Some(w);
+        if silent && !was_focused {
             self.quiet.insert(w, self.now + 3.0);
         }
         self.cmd_send(w, ws, !silent);
@@ -710,6 +745,18 @@ impl Model {
                 None => self.add_window(info),
             }
         }
+        // a rule that takes you along, once every new window is in place
+        for w in std::mem::take(&mut self.follow_rules) {
+            if let Some(ws) = self.wins.get(&w).map(|x| x.ws) {
+                if let Some(m) = self.monitor_showing(ws) {
+                    self.active_mon = m;
+                } else {
+                    let mon = self.active_mon;
+                    self.show_ws(ws, mon);
+                }
+                self.focus_window(w);
+            }
+        }
         for w in late_titles {
             self.apply_ws_rule(w);
         }
@@ -735,12 +782,16 @@ impl Model {
                 st.zoomed = None;
             }
         }
-        // drop restore entries for windows that never showed up (after a grace period,
-        // so transient NotFound backoffs during startup don't wipe saved workspaces)
-        if !self.restore.is_empty() && self.now > 0.0 {
+        if !self.started {
+            self.adopting.extend(s.pending.iter().copied());
+        }
+        // drop restore/adopting entries for windows that never showed up (after a grace period,
+        // so transient NotFound backoffs during startup don't wipe saved workspaces or trigger rules)
+        if (!self.restore.is_empty() || !self.adopting.is_empty()) && self.now > 0.0 {
             let until = *self.restore_until.get_or_insert(self.now + 10.0);
             if self.started && self.now >= until && s.pending.is_empty() {
                 self.restore.clear();
+                self.adopting.clear();
             }
         }
         self.started = true;
@@ -775,15 +826,8 @@ impl Model {
         let Some(ws) = self.wins.get(&w).map(|x| x.ws) else {
             return;
         };
-        if let Some(m) = self.monitor_showing(ws) {
-            self.active_mon = m;
-            self.touch_mru(ws, w);
-            return;
-        }
-        // focus landed on a window of a hidden workspace
-        if self.quiet.contains_key(&w) {
-            // a silent workspace rule sent it there: its app activating doesn't take you
-            self.quiet.remove(&w);
+        if self.quiet.remove(&w).is_some() {
+            // a silent workspace rule sent it away: its app activating doesn't take you
             match prev.filter(|p| {
                 self.wins
                     .get(p)
@@ -794,6 +838,12 @@ impl Model {
             }
             return;
         }
+        if let Some(m) = self.monitor_showing(ws) {
+            self.active_mon = m;
+            self.touch_mru(ws, w);
+            return;
+        }
+        // focus landed on a window of a hidden workspace
         if self.now < self.suppress_until && self.intended_focus != Some(w) {
             // a side effect of our own switch/close (macOS picked some window of the
             // app): put focus back where it belongs, once
@@ -1057,6 +1107,7 @@ impl Model {
         if old == ws {
             return;
         }
+        self.fresh.remove(&w);
         if let Some(st) = self.wss.get_mut(&old) {
             st.forget(w);
         }
@@ -1065,6 +1116,39 @@ impl Model {
         win.sent = None;
         win.accepted = None;
         self.place(w);
+        self.place_free_on_shown_monitor(w, ws);
+    }
+
+    /// If free window `w` is on a workspace shown on another display than its current
+    /// frame, move it onto that display so `track_free_windows` won't snap it right back.
+    fn place_free_on_shown_monitor(&mut self, w: Wid, ws: usize) {
+        if self.is_laid_out(w) {
+            return;
+        }
+        let Some(mon) = self.monitor_showing(ws) else {
+            return;
+        };
+        let (hidden, bounds, float_frame) = {
+            let x = &self.wins[&w];
+            (x.hidden, x.bounds, x.float_frame)
+        };
+        let area = self.area(mon);
+        if hidden {
+            let cur = float_frame.unwrap_or(bounds);
+            if self.monitor_at(cur.center()) != Some(mon) {
+                self.wins.get_mut(&w).unwrap().float_frame = Some(centred(cur, area));
+            }
+        } else if self.monitor_at(bounds.center()) != Some(mon) {
+            let r = centred(bounds, area);
+            let win = self.wins.get_mut(&w).unwrap();
+            win.float_frame = Some(r);
+            win.goal = Some(Goal {
+                kind: GoalKind::Restore,
+                rect: r,
+            });
+            win.sent = None;
+            win.accepted = None;
+        }
     }
 
     /// Where windows of a hidden workspace park, for display `mon` and a window of

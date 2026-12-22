@@ -2409,3 +2409,253 @@ fn focus_next_and_prev_cycle_tiles_then_floats() {
     }
     s.check(true);
 }
+
+#[test]
+fn workspace_rule_ignores_already_open_pending_startup_windows() {
+    let mut s = ruled("workspace 3 app ^Slack$\n");
+    // Pass 1 of a fresh startup: existing windows are still resolving (`pending`), `windows` empty.
+    let mut snap1 = s.snapshot();
+    snap1.pending.push(100);
+    let fx = s.model.reconcile(&snap1);
+    s.apply(fx);
+    // Pass 2: the already-open Slack window finishes resolving (wid 100).
+    let existing = s.open("Slack");
+    assert_eq!(existing, 100);
+    s.run(0.5);
+    assert_eq!(s.model.wins[&existing].ws, 1, "already-open window moved by rule");
+    assert_eq!(s.model.active_ws(), 1);
+    // A genuinely new Slack window opened after startup DOES follow the rule.
+    let fresh_sl = s.open("Slack");
+    s.run(0.5);
+    assert_eq!(s.model.wins[&fresh_sl].ws, 3);
+    assert_eq!(s.model.active_ws(), 3);
+    s.check(true);
+}
+
+#[test]
+fn workspace_rule_does_not_unzoom_current_workspace() {
+    let mut s = ruled("workspace 4 silent app ^Music$\n");
+    let a = s.open("a");
+    s.run(0.3);
+    let _b = s.open("b");
+    s.run(0.3);
+    s.focused = Some(a);
+    s.run(0.1);
+    s.cmd("zoom").unwrap();
+    s.run(0.3);
+    assert_eq!(s.model.wss[&1].zoomed, Some(a));
+    assert_eq!(s.frame(a), s.area());
+    // A silent rule opens Music on workspace 4: workspace 1 must stay zoomed.
+    let m = s.open("Music");
+    s.run(1.0);
+    assert_eq!(s.model.wins[&m].ws, 4);
+    assert_eq!(s.model.active_ws(), 1);
+    assert_eq!(s.focused, Some(a));
+    assert_eq!(s.model.wss[&1].zoomed, Some(a), "silent rule un-zoomed current workspace");
+    assert_eq!(s.frame(a), s.area());
+    s.check(true);
+}
+
+#[test]
+fn silent_workspace_rule_targeting_other_display_keeps_focus() {
+    let ext = Monitor {
+        id: 2,
+        frame: rect(1440.0, 0.0, 1920.0, 1080.0),
+        visible: rect(1440.0, 25.0, 1920.0, 1055.0),
+    };
+    let mut c = cfg();
+    c.ws_rules = Config::parse("workspace 2 silent app ^Music$\n").0.ws_rules;
+    let mut s = Sim::with_monitors(c, vec![mbp(), ext]);
+    let a = s.open("a");
+    s.run(0.3);
+    assert_eq!(s.model.shown[&1], 1);
+    assert_eq!(s.model.shown[&2], 2);
+    // Music opens and takes focus; its silent rule targets workspace 2 (shown on display 2).
+    let m = s.open("Music");
+    s.run(1.0);
+    assert_eq!(s.model.wins[&m].ws, 2);
+    assert_eq!(s.model.active_mon, 1, "silent rule stole active monitor");
+    assert_eq!(s.model.active_ws(), 1);
+    assert_eq!(s.focused, Some(a), "silent rule stole focus to display 2");
+    assert_eq!(s.frame(m), s.model.area(2), "Music tiled on display 2");
+    // Later clicking Music on display 2 focuses it normally.
+    s.focused = Some(m);
+    s.run(0.3);
+    assert_eq!(s.model.active_mon, 2);
+    assert_eq!(s.focused, Some(m));
+    s.check(true);
+}
+
+#[test]
+fn workspace_rule_on_fixed_window_targeting_other_display() {
+    let ext = Monitor {
+        id: 2,
+        frame: rect(1440.0, 0.0, 1920.0, 1080.0),
+        visible: rect(1440.0, 25.0, 1920.0, 1055.0),
+    };
+    let mut c = cfg();
+    c.ws_rules = Config::parse("workspace 2 app ^Calculator$\n").0.ws_rules;
+    let mut s = Sim::with_monitors(c, vec![mbp(), ext.clone()]);
+    let _a = s.open("a");
+    s.run(0.3);
+    let calc = s.open_with("Calculator", |w| {
+        w.kind = Kind::Fixed;
+        w.frame = rect(200.0, 200.0, 300.0, 400.0); // opened on display 1
+    });
+    s.run(0.6);
+    assert_eq!(s.model.wins[&calc].ws, 2, "track_free_windows snapped it back to ws 1");
+    assert!(s.model.wins[&calc].floating);
+    assert!(ext.frame.contains(s.frame(calc).center()), "moved onto display 2: {:?}", s.frame(calc));
+    s.check(true);
+}
+
+#[test]
+fn silent_workspace_rule_focused_while_pending_allows_later_cmd_tab() {
+    let mut s = ruled("workspace 4 silent app ^Music$\n");
+    let k = s.open("kitty");
+    s.run(0.3);
+    // Pass 1: Music is still pending while macOS already reports it as focused.
+    let mut snap = s.snapshot();
+    snap.pending.push(101);
+    snap.focused = Some(101);
+    let fx = s.model.reconcile(&snap);
+    s.apply(fx);
+    // Pass 2: Music resolves (wid 101) while still focused.
+    let m = s.open("Music");
+    assert_eq!(m, 101);
+    s.run(1.0);
+    assert_eq!(s.model.wins[&m].ws, 4);
+    assert_eq!(s.model.active_ws(), 1);
+    assert_eq!(s.focused, Some(k));
+    // Deliberate Cmd-Tab 1s later must not be blocked by a stale `quiet` entry.
+    s.focused = Some(m);
+    s.run(1.0);
+    assert_eq!(s.model.active_ws(), 4);
+    s.check(true);
+}
+
+#[test]
+fn workspace_rule_rapid_windows_immediate_close_and_manual_roundtrip() {
+    let mut s = ruled(
+        "workspace 4 silent app ^Music$\n\
+         workspace 2 silent title Settings$\n",
+    );
+    let k = s.open("kitty");
+    s.run(0.3);
+    // Two matching silent windows open rapidly in the same tick.
+    let m1 = s.open("Music");
+    let m2 = s.open("Music");
+    s.run(1.0);
+    assert_eq!(s.model.wins[&m1].ws, 4);
+    assert_eq!(s.model.wins[&m2].ws, 4);
+    assert_eq!(s.model.active_ws(), 1);
+    assert_eq!(s.focused, Some(k));
+    // Immediate close of a matching window leaves no crash or stuck focus.
+    let m3 = s.open("Music");
+    s.tick(0.02);
+    s.close(m3);
+    s.run(0.5);
+    assert_eq!(s.model.active_ws(), 1);
+    assert_eq!(s.focused, Some(k));
+    // A window moved away and back by hand within 3s must not match a late-title rule.
+    let a = s.open("App");
+    s.run(0.2);
+    s.cmd("send 3 --follow").unwrap();
+    s.run(0.2);
+    s.cmd("send 1 --follow").unwrap();
+    s.run(0.2);
+    s.win_mut(a).unwrap().title = "App Settings".into();
+    s.run(0.5);
+    assert_eq!(s.model.wins[&a].ws, 1, "moved window hijacked by late-title rule");
+    s.check(true);
+}
+
+#[test]
+fn focus_next_prev_edge_cases() {
+    // Empty workspace
+    let mut s = Sim::new(cfg());
+    s.run(0.1);
+    s.cmd("focus next").unwrap();
+    s.cmd("focus prev").unwrap();
+    assert_eq!(s.focused, None);
+
+    // Single window: unfocused -> focuses it; focused -> no-op
+    let a = s.open("a");
+    s.run(0.3);
+    s.focused = None;
+    s.run(0.1);
+    s.cmd("focus next").unwrap();
+    s.run(0.1);
+    assert_eq!(s.focused, Some(a));
+    s.cmd("focus prev").unwrap();
+    s.run(0.1);
+    assert_eq!(s.focused, Some(a));
+
+    // Stack layout with tiled + floating windows
+    let b = s.open("b");
+    s.run(0.2);
+    let f = s.open("f");
+    s.run(0.2);
+    s.cmd("float").unwrap();
+    s.run(0.2);
+    s.cmd("layout stack").unwrap();
+    s.run(0.2);
+    s.focused = Some(a);
+    s.run(0.1);
+    s.cmd("focus next").unwrap();
+    s.run(0.1);
+    assert_eq!(s.focused, Some(b));
+    s.cmd("focus next").unwrap();
+    s.run(0.1);
+    assert_eq!(s.focused, Some(f));
+    s.cmd("focus next").unwrap();
+    s.run(0.1);
+    assert_eq!(s.focused, Some(a));
+    s.cmd("focus prev").unwrap();
+    s.run(0.1);
+    assert_eq!(s.focused, Some(f));
+    s.check(true);
+
+    // Two displays: cycles only windows on the focused display's workspace
+    let ext = Monitor {
+        id: 2,
+        frame: rect(1440.0, 0.0, 1920.0, 1080.0),
+        visible: rect(1440.0, 25.0, 1920.0, 1055.0),
+    };
+    let mut s = Sim::with_monitors(cfg(), vec![mbp(), ext]);
+    let w1 = s.open("w1");
+    s.run(0.2);
+    let w2 = s.open("w2");
+    s.run(0.2);
+    let w3 = s.open("w3");
+    s.run(0.2);
+    s.cmd("send 2").unwrap(); // w3 on display 2
+    s.run(0.3);
+    s.focused = Some(w1);
+    s.run(0.1);
+    for _ in 0..4 {
+        s.cmd("focus next").unwrap();
+        s.run(0.1);
+        assert_ne!(s.focused, Some(w3), "jumped to other display");
+    }
+    assert!(s.focused == Some(w1) || s.focused == Some(w2));
+    s.check(true);
+}
+
+#[test]
+fn workspace_rule_leaves_windows_opening_at_the_same_time() {
+    let mut s = ruled("workspace 3 app ^Slack$\nworkspace 4 silent app ^Music$\n");
+    let a = s.open("kitty");
+    s.run(0.3);
+    // several apps opening at once (login): each window where it belongs
+    let sl = s.open("Slack");
+    let k = s.open("kitty");
+    let m = s.open("Music");
+    s.run(1.5);
+    assert_eq!(s.model.wins[&sl].ws, 3);
+    assert_eq!(s.model.wins[&m].ws, 4);
+    assert_eq!(s.model.wins[&k].ws, 1, "taken along by Slack's rule");
+    assert_eq!(s.model.wins[&a].ws, 1);
+    assert_eq!(s.model.active_ws(), 3);
+    s.check(true);
+}

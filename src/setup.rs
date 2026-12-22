@@ -159,12 +159,14 @@ const RIVALS: &[(&str, &str, &str)] = &[
 
 /// Running rivals: (what, how to stop it).
 pub fn rivals() -> Vec<(&'static str, &'static str)> {
+    let uid = unsafe { crate::ffi::getuid() }.to_string();
     RIVALS
         .iter()
         .filter(|(name, ..)| {
             std::process::Command::new("/usr/bin/pgrep")
-                .args(["-x", name])
+                .args(["-u", &uid, "-x", name])
                 .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success())
         })

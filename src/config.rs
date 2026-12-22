@@ -423,6 +423,9 @@ mod tests {
         // an app called "silent..." isn't the keyword
         let (c, errs) = Config::parse("workspace 2 app ^silent$");
         assert!(errs.is_empty() && !c.ws_rules[0].silent);
+        // out-of-range workspace numbers and invalid mode names
+        let (_, errs) = Config::parse("workspace 0 app ^A$\nworkspace 100 app ^A$\nmode bad:name\n");
+        assert_eq!(errs.len(), 3, "{errs:?}");
     }
 
     #[test]
@@ -453,7 +456,11 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for b in &c.binds {
             let app = b.app.as_ref().map(|m| m.to_string());
-            assert!(seen.insert((b.mods, b.key.clone(), app)), "duplicate {}", b.key);
+            assert!(
+                seen.insert((b.mode.clone(), b.mods, b.key.clone(), app)),
+                "duplicate {}",
+                b.key
+            );
         }
     }
 

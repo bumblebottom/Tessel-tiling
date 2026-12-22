@@ -246,32 +246,60 @@ struct Entry {
     hits: AtomicUsize,
 }
 
-/// (mode, key code, modifiers) -> bindings.
-type Table = HashMap<(String, u16, u64), Vec<Arc<Entry>>>;
-static TABLE: RwLock<Option<Table>> = RwLock::new(None);
-/// The current mode ("" = normal bindings).
-static MODE: RwLock<String> = RwLock::new(String::new());
+type ModeMap = HashMap<(u16, u64), Vec<Arc<Entry>>>;
+
+struct Table {
+    /// Normal bindings (`mode == ""`), looked up without hashing a mode name.
+    normal: ModeMap,
+    /// Named modes (`mode -> bindings`).
+    modes: HashMap<String, ModeMap>,
+}
+
+struct State {
+    table: Option<Table>,
+    /// The current mode ("" = normal bindings).
+    mode: String,
+}
+
+static STATE: RwLock<State> = RwLock::new(State {
+    table: None,
+    mode: String::new(),
+});
 /// Told when the mode changes (the daemon posts its change notification).
 static ON_MODE: Mutex<Option<fn()>> = Mutex::new(None);
 
 /// The current mode, or None for the normal bindings.
 pub fn mode() -> Option<String> {
-    let m = MODE.read().unwrap();
-    (!m.is_empty()).then(|| m.clone())
+    let s = STATE.read().unwrap();
+    (!s.mode.is_empty()).then(|| s.mode.clone())
 }
 
-/// Switch mode (`default` or "" for the normal bindings). Any thread.
+fn notify_mode() {
+    let cb = *ON_MODE.lock().unwrap();
+    if let Some(f) = cb {
+        f();
+    }
+}
+
+/// Switch mode (`default` or "" for the normal bindings). Ignores unknown modes when
+/// a binding table is loaded. Any thread.
 pub fn set_mode(name: &str) {
     let name = if name == DEFAULT_MODE { "" } else { name };
-    {
-        let mut m = MODE.write().unwrap();
-        if *m == name {
+    let changed = {
+        let mut s = STATE.write().unwrap();
+        if !name.is_empty() && s.table.as_ref().is_some_and(|t| !t.modes.contains_key(name)) {
             return;
         }
-        *m = name.to_string();
-    }
-    if let Some(f) = *ON_MODE.lock().unwrap() {
-        f();
+        if s.mode == name {
+            false
+        } else {
+            s.mode.clear();
+            s.mode.push_str(name);
+            true
+        }
+    };
+    if changed {
+        notify_mode();
     }
 }
 
@@ -299,6 +327,7 @@ fn shell_path() -> &'static str {
 
 extern "C" {
     fn tessel_frontmost(buf: *mut u8, len: i32) -> i32;
+    #[cfg(not(test))]
     fn tessel_keycode_for_char(ch: u32) -> i32;
 }
 
@@ -307,15 +336,25 @@ fn keycode(key: &str, cache: &mut HashMap<char, Option<u16>>) -> Option<u16> {
     if let Some((_, c)) = NAMED.iter().find(|(n, _)| *n == key) {
         return Some(*c);
     }
-    let ch = key.chars().next()?;
-    *cache.entry(ch).or_insert_with(|| {
-        let c = unsafe { tessel_keycode_for_char(ch as u32) };
-        if c >= 0 {
-            Some(c as u16)
-        } else {
-            ansi_code(key)
-        }
-    })
+    // Carbon Text Input Sources must only be called on the main thread (and depend on
+    // the host's active keyboard layout); unit tests run on worker threads in parallel.
+    #[cfg(test)]
+    {
+        let _ = cache;
+        ansi_code(key)
+    }
+    #[cfg(not(test))]
+    {
+        let ch = key.chars().next()?;
+        *cache.entry(ch).or_insert_with(|| {
+            let c = unsafe { tessel_keycode_for_char(ch as u32) };
+            if c >= 0 {
+                Some(c as u16)
+            } else {
+                ansi_code(key)
+            }
+        })
+    }
 }
 
 /// Install a new set of bindings (config load / reload / keyboard layout change).
@@ -324,17 +363,26 @@ pub fn set(binds: &[Bind]) {
     let _ = shell_path();
     let t = build(binds);
     // a mode that no longer exists (config changed): back to the normal bindings
-    let cur = MODE.read().unwrap().clone();
-    let keep = cur.is_empty() || t.keys().any(|k| k.0 == cur);
-    *TABLE.write().unwrap() = Some(t);
-    if !keep {
-        set_mode("");
+    let left_mode = {
+        let mut s = STATE.write().unwrap();
+        let drop_mode = !s.mode.is_empty() && !t.modes.contains_key(&s.mode);
+        s.table = Some(t);
+        if drop_mode {
+            s.mode.clear();
+        }
+        drop_mode
+    };
+    if left_mode {
+        notify_mode();
     }
 }
 
 fn build(binds: &[Bind]) -> Table {
     let mut cache = HashMap::new();
-    let mut t: Table = HashMap::new();
+    let mut t = Table {
+        normal: HashMap::new(),
+        modes: HashMap::new(),
+    };
     for b in binds {
         let Some(code) = keycode(&b.key, &mut cache) else {
             crate::log(format!("keys: no key for {:?} on this keyboard layout", b.key));
@@ -350,7 +398,12 @@ fn build(binds: &[Bind]) -> Table {
             },
             _ => None,
         };
-        t.entry((b.mode.clone(), code, b.mods)).or_default().push(Arc::new(Entry {
+        let map = if b.mode.is_empty() {
+            &mut t.normal
+        } else {
+            t.modes.entry(b.mode.clone()).or_default()
+        };
+        map.entry((code, b.mods)).or_default().push(Arc::new(Entry {
             bind: b.clone(),
             send,
             hits: AtomicUsize::new(0),
@@ -361,12 +414,14 @@ fn build(binds: &[Bind]) -> Table {
 
 /// `tessel keys`: every binding with how often it fired since the last reload.
 pub fn listing() -> String {
-    let g = TABLE.read().unwrap();
-    let Some(t) = g.as_ref() else {
+    let g = STATE.read().unwrap();
+    let Some(t) = g.table.as_ref() else {
         return "no bindings loaded\n".into();
     };
     let mut rows: Vec<(String, String)> = t
+        .normal
         .values()
+        .chain(t.modes.values().flat_map(|m| m.values()))
         .flatten()
         .map(|e| {
             let b = &e.bind;
@@ -424,10 +479,12 @@ extern "C" fn callback(
         }
         let code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode) as u16;
         let mods = CGEventGetFlags(event) & (MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_CMD);
-        let mode = MODE.read().unwrap().clone();
-        let hit = match TABLE.read().unwrap().as_ref() {
-            Some(t) => lookup(t, &mode, code, mods, frontmost),
-            None => Hit::Pass,
+        let hit = {
+            let g = STATE.read().unwrap();
+            match g.table.as_ref() {
+                Some(t) => lookup(t, &g.mode, code, mods, frontmost),
+                None => Hit::Pass,
+            }
         };
         let entry = match hit {
             Hit::Bound(e) => e,
@@ -460,24 +517,30 @@ enum Hit {
 /// What a key press does in `mode`. `front` names the frontmost app (asked only if a
 /// binding for this key is app-specific).
 fn lookup(t: &Table, mode: &str, code: u16, mods: u64, front: impl Fn() -> String) -> Hit {
-    let Some(list) = t.get(&(mode.to_string(), code, mods)) else {
-        if !mode.is_empty() && code == ESCAPE && mods == 0 {
-            return Hit::LeaveMode;
-        }
-        return Hit::Pass;
+    let list = if mode.is_empty() {
+        t.normal.get(&(code, mods))
+    } else {
+        t.modes.get(mode).and_then(|m| m.get(&(code, mods)))
     };
-    let front = if list.iter().any(|e| e.bind.app.is_some()) { front() } else { String::new() };
-    // an app's own binding wins over a general one, whatever the file order
-    list.iter()
-        .find(|e| e.bind.app.as_ref().is_some_and(|m| m.matches(&front)))
-        .or_else(|| list.iter().find(|e| e.bind.app.is_none()))
-        .map_or(Hit::Pass, |e| Hit::Bound(e.clone()))
+    let matched = list.and_then(|list| {
+        let front = if list.iter().any(|e| e.bind.app.is_some()) { front() } else { String::new() };
+        // an app's own binding wins over a general one, whatever the file order
+        list.iter()
+            .find(|e| e.bind.app.as_ref().is_some_and(|m| m.matches(&front)))
+            .or_else(|| list.iter().find(|e| e.bind.app.is_none()))
+    });
+    match matched {
+        Some(e) => Hit::Bound(e.clone()),
+        None if !mode.is_empty() && code == ESCAPE && mods == 0 => Hit::LeaveMode,
+        None => Hit::Pass,
+    }
 }
 
 fn dispatch(e: &Entry) {
     match &e.bind.action {
         Action::Tessel(cmd) => {
-            if let Some(run) = *RUN.lock().unwrap() {
+            let run = *RUN.lock().unwrap();
+            if let Some(run) = run {
                 run(cmd.clone());
             }
         }
@@ -707,5 +770,71 @@ mod tests {
         );
         assert_eq!(errs.len(), 1, "{errs:?}"); // the app-specific + general pair is fine
         assert_eq!(c.binds.len(), 4);
+    }
+
+    #[test]
+    fn app_specific_binds_and_escape_in_mode() {
+        let (c, errs) = crate::config::Config::parse(
+            "bind opt-r mode resize\n\
+             mode resize\n\
+             bind left resize west 40\n\
+             bind left app ^Vim$ key left\n\
+             bind escape app ^Vim$ key escape\n\
+             mode default\n",
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+        let t = build(&c.binds);
+        let left = 123;
+        // In Vim, app-specific binds win over general ones (and Escape is bound).
+        assert_eq!(action(lookup(&t, "resize", left, 0, || "Vim".into())), "key");
+        assert_eq!(action(lookup(&t, "resize", ESCAPE, 0, || "Vim".into())), "key");
+        // In another app, general left fires, and unmatched Escape still leaves the mode.
+        assert_eq!(action(lookup(&t, "resize", left, 0, || "Safari".into())), "resize west 40");
+        assert_eq!(action(lookup(&t, "resize", ESCAPE, 0, || "Safari".into())), "leave");
+    }
+
+    #[test]
+    fn set_mode_callback_holds_no_lock_and_reload_drops_removed_mode() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn cb() {
+            // Re-entering STATE and ON_MODE from the callback would deadlock if any lock were held.
+            let _ = mode();
+            drop(ON_MODE.try_lock().expect("ON_MODE lock held during callback"));
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let (c1, errs) = crate::config::Config::parse(
+            "bind opt-r mode resize\nmode resize\nbind left resize west 40\nmode default\n",
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+        set(&c1.binds);
+        on_mode_change(cb);
+        CALLS.store(0, Ordering::SeqCst);
+
+        // Unknown mode is refused when a table is loaded.
+        set_mode("nonexistent");
+        assert_eq!(mode(), None);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+
+        // Entering a real mode notifies once; setting the same mode again is a no-op.
+        set_mode("resize");
+        assert_eq!(mode().as_deref(), Some("resize"));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        set_mode("resize");
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+        // Reloading with the mode still present keeps it.
+        set(&c1.binds);
+        assert_eq!(mode().as_deref(), Some("resize"));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+
+        // Reloading without the mode resets to default and notifies.
+        let (c2, _) = crate::config::Config::parse("bind opt-left focus west\n");
+        set(&c2.binds);
+        assert_eq!(mode(), None);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+
+        // Clean up global callback.
+        *ON_MODE.lock().unwrap() = None;
     }
 }

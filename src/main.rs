@@ -256,6 +256,13 @@ impl Daemon {
             Some("bind") => {
                 let rest = line.trim_start().strip_prefix("bind").unwrap_or("").trim();
                 let b = keys::parse_bind(rest)?;
+                if let keys::Action::Mode(m) = &b.action {
+                    if m != keys::DEFAULT_MODE
+                        && !self.model.cfg.binds.iter().any(|o| o.mode == *m)
+                    {
+                        return Err(format!("no mode {m:?} in the config"));
+                    }
+                }
                 let name = keys::combo_name(b.mods, &b.key);
                 keys::upsert_bind(&mut self.model.cfg.binds, b);
                 keys::set(&self.model.cfg.binds);
@@ -807,9 +814,16 @@ fn daemon() {
     // misbehaving: say so (off the main thread: it runs pgrep)
     std::thread::spawn(|| {
         let found = setup::rivals();
-        if let Some((what, stop)) = found.first() {
+        for (what, stop) in &found {
             log(format!("another window manager is running: {what}; to stop it: {stop}"));
-            notify("tessel", &format!("{what} is also running: stop it ({stop})"));
+        }
+        if let Some((what, stop)) = found.first() {
+            let more = if found.len() > 1 {
+                format!(" (+{} more; see /tmp/tessel.log)", found.len() - 1)
+            } else {
+                String::new()
+            };
+            notify("tessel", &format!("{what} is also running: stop it ({stop}){more}"));
         }
     });
     std::thread::spawn(move || serve(listener));
