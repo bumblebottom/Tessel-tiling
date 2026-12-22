@@ -287,6 +287,10 @@ pub struct Model {
 }
 
 /// `r`'s size (at most the area's), centred in `area`.
+fn min_size(wins: &HashMap<Wid, Win>, w: Wid) -> (f64, f64) {
+    wins.get(&w).map_or((0.0, 0.0), |x| x.min)
+}
+
 fn centred(r: Rect, area: Rect) -> Rect {
     let (w, h) = (r.w.min(area.w), r.h.min(area.h));
     rect(
@@ -752,12 +756,7 @@ impl Model {
         // a rule that takes you along, once every new window is in place
         if let Some(w) = self.follow_rule.take() {
             if let Some(ws) = self.wins.get(&w).map(|x| x.ws) {
-                if let Some(m) = self.monitor_showing(ws) {
-                    self.active_mon = m;
-                } else {
-                    let mon = self.active_mon;
-                    self.show_ws(ws, mon);
-                }
+                self.go_to_ws(ws);
                 self.place_free_on_shown_monitor(w, ws);
                 self.focus_window(w);
             }
@@ -797,6 +796,9 @@ impl Model {
             if self.started && self.now >= until && s.pending.is_empty() {
                 self.restore.clear();
                 self.adopting.clear();
+                let (wins, departed) = (&self.wins, &self.departed);
+                self.float_override
+                    .retain(|w, _| wins.contains_key(w) || departed.contains_key(w));
             }
         }
         self.started = true;
@@ -953,6 +955,13 @@ impl Model {
         self.active_mon = mon;
     }
 
+    /// Make `ws` the active workspace: on the display showing it, else on the active one
+    /// (without touching focus).
+    fn go_to_ws(&mut self, ws: usize) {
+        let mon = self.monitor_showing(ws).unwrap_or(self.active_mon);
+        self.show_ws(ws, mon);
+    }
+
     /// Free windows (floating, or on a float-layout workspace) on shown workspaces:
     /// remember where they are; one dragged onto another display joins its workspace.
     fn track_free_windows(&mut self) {
@@ -1015,7 +1024,7 @@ impl Model {
             if self.wss[&ws].layout == LayoutKind::Dwindle {
                 self.settle_ws(ws);
                 let wins = &self.wins;
-                let mins = |w: Wid| wins.get(&w).map(|x| x.min).unwrap_or((0.0, 0.0));
+                let mins = |w: Wid| min_size(wins, w);
                 let st = self.wss.get_mut(&ws).unwrap();
                 if (b.x - reference.x).abs() > 4.0 {
                     st.tree
@@ -1101,7 +1110,7 @@ impl Model {
         let area = self.area(mon);
         let gap = self.cfg.gap;
         let wins = &self.wins;
-        let mins = |w: Wid| wins.get(&w).map(|x| x.min).unwrap_or((0.0, 0.0));
+        let mins = |w: Wid| min_size(wins, w);
         if let Some(st) = self.wss.get_mut(&ws) {
             st.tree.settle(area, gap, &mins);
         }
@@ -1210,7 +1219,6 @@ impl Model {
     /// Where every window should be now.
     fn compute_goals(&mut self) {
         let mut goals: HashMap<Wid, Option<Goal>> = HashMap::new();
-        let mut raise: Vec<Wid> = vec![];
         let shown: Vec<(u32, usize)> = self.shown.iter().map(|(&m, &w)| (m, w)).collect();
         let shown_ws: HashSet<usize> = shown.iter().map(|x| x.1).collect();
         let gap = self.cfg.gap;
@@ -1227,7 +1235,7 @@ impl Model {
                 )
             };
             let wins = &self.wins;
-            let mins = |w: Wid| wins.get(&w).map(|x| x.min).unwrap_or((0.0, 0.0));
+            let mins = |w: Wid| min_size(wins, w);
             let tiles = if has_pending {
                 // the tree without leaves that are still being looked up (no tile, no gap)
                 let mut tree = self.wss[&ws].tree.clone();
@@ -1256,7 +1264,7 @@ impl Model {
                 }
                 // only when minimum sizes can't all fit: a window larger than its tile
                 // at least stays on screen
-                let (mw, mh) = self.wins.get(&w).map(|x| x.min).unwrap_or((0.0, 0.0));
+                let (mw, mh) = min_size(&self.wins, w);
                 if mw > r.w {
                     r.x = r.x.min(area.max_x() - mw).max(area.x);
                 }
@@ -1271,9 +1279,6 @@ impl Model {
                     }),
                 );
             }
-            if let Some(z) = zoomed {
-                raise.push(z);
-            }
             // free windows: back to where they were when the workspace was last shown
             let free: Vec<Wid> = self
                 .wins
@@ -1283,21 +1288,12 @@ impl Model {
                 .collect();
             for w in free {
                 let x = &self.wins[&w];
-                let g = if x.hidden {
-                    let r = x
-                        .float_frame
-                        .filter(|f| !mostly_offscreen(f, &self.monitors))
-                        .unwrap_or_else(|| centred(x.bounds, area));
-                    Some(Goal {
-                        kind: GoalKind::Restore,
-                        rect: r,
-                    })
-                } else if x.goal.is_none()
+                // on a shown workspace but off screen (an app moved it, a hide that landed
+                // late): bring it back too
+                let stray = x.goal.is_none()
                     && mostly_offscreen(&x.bounds, &self.monitors)
-                    && x.sent.is_none_or(|(_, t)| self.now - t >= SETTLE)
-                {
-                    // on a shown workspace but off screen (an app moved it, a hide that
-                    // landed late): bring it back
+                    && x.sent.is_none_or(|(_, t)| self.now - t >= SETTLE);
+                let g = if x.hidden || stray {
                     let r = x
                         .float_frame
                         .filter(|f| !mostly_offscreen(f, &self.monitors))
@@ -1378,15 +1374,6 @@ impl Model {
             }
             win.goal = g;
         }
-        for z in raise {
-            // keep a zoomed tile above the others when it is (re)applied
-            if let Some(x) = self.wins.get(&z) {
-                if x.sent.is_none() {
-                    let pid = x.pid;
-                    self.effects.push(Effect::Raise { wid: z, pid });
-                }
-            }
-        }
     }
 
     /// Compare goals with real frames; send what is needed. Returns true if a minimum
@@ -1433,14 +1420,16 @@ impl Model {
             };
             // a different frame still on its way would land after this check: send ours
             // so it lands last
-            let other_in_flight = win.sent.is_some_and(|(r, t)| {
-                now - t < SETTLE
-                    && !(if hide {
-                        r.same_origin(&target, 0.5)
-                    } else {
-                        r.close(&target, 0.5)
-                    })
-            });
+            let is_target = |r: &Rect| {
+                if hide {
+                    r.same_origin(&target, 0.5)
+                } else {
+                    r.close(&target, 0.5)
+                }
+            };
+            let other_in_flight = win
+                .sent
+                .is_some_and(|(r, t)| now - t < SETTLE && !is_target(&r));
             if at_target && other_in_flight {
                 sends.push((w, target, !hide));
                 continue;
@@ -1453,18 +1442,10 @@ impl Model {
                 }
                 continue;
             }
-            let sent_this = win.sent.is_some_and(|(r, _)| {
-                if hide {
-                    r.same_origin(&target, 0.5)
-                } else {
-                    r.close(&target, 0.5)
-                }
-            });
-            if !sent_this {
+            let Some((_, t_sent)) = win.sent.filter(|(r, _)| is_target(r)) else {
                 sends.push((w, target, !hide));
                 continue;
-            }
-            let t_sent = win.sent.unwrap().1;
+            };
             if now - t_sent < SETTLE || now - win.stable_since < STABLE {
                 continue; // in flight, or still moving
             }
@@ -1549,10 +1530,14 @@ impl Model {
         }
         for (w, r, resize) in sends {
             let win = self.wins.get_mut(&w).unwrap();
+            let pid = win.pid;
+            // a zoomed tile goes above the others when its frame is first applied
+            if win.sent.is_none() && self.wss.get(&win.ws).is_some_and(|st| st.zoomed == Some(w)) {
+                self.effects.push(Effect::Raise { wid: w, pid });
+            }
             win.sent = Some((r, now));
             win.pre_send = win.bounds;
             win.accepted = None;
-            let pid = win.pid;
             self.effects.push(Effect::Frame {
                 wid: w,
                 pid,
@@ -1854,10 +1839,7 @@ impl Model {
                     .and_then(|v| v.parse().ok())
                     .ok_or("show <window id>")?;
                 let ws = self.wins.get(&w).map(|x| x.ws).ok_or("no such window")?;
-                if self.monitor_showing(ws).is_none() {
-                    let mon = self.active_mon;
-                    self.show_ws(ws, mon);
-                }
+                self.go_to_ws(ws);
                 self.focus_window(w);
                 Ok(String::new())
             }
@@ -1936,12 +1918,7 @@ impl Model {
         let was_focused = self.observed_focus == Some(w) || self.intended_focus == Some(w);
         self.move_to_ws(w, ws);
         if follow {
-            if let Some(m) = self.monitor_showing(ws) {
-                self.active_mon = m;
-            } else {
-                let mon = self.active_mon;
-                self.show_ws(ws, mon);
-            }
+            self.go_to_ws(ws);
             self.place_free_on_shown_monitor(w, ws);
             self.focus_window(w);
         } else if was_focused {
@@ -2131,7 +2108,7 @@ impl Model {
             }
             self.settle_ws(ws);
             let wins = &self.wins;
-            let m = |w: Wid| wins.get(&w).map(|x| x.min).unwrap_or((0.0, 0.0));
+            let m = |w: Wid| min_size(wins, w);
             let st = self.wss.get_mut(&ws).unwrap();
             // move the edge on side d outwards; with no edge there, pull the opposite one in
             if !st.tree.resize(f, d, px, area, gap, &m)
@@ -2577,6 +2554,18 @@ impl Model {
                     st.tree.remove(leaf);
                 }
             }
+        }
+    }
+
+    /// After `load`: the state is from an earlier login. macOS numbers windows from the
+    /// start again, so its window ids mean nothing now: keep only the workspaces' layouts
+    /// and which ones were shown.
+    pub fn forget_windows(&mut self) {
+        self.restore.clear();
+        self.float_override.clear();
+        for st in self.wss.values_mut() {
+            st.tree = Tree::default();
+            st.zoomed = None;
         }
     }
 

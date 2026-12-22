@@ -8,4 +8,5 @@ fn main() {
         .compile("tesselshim");
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=Carbon");
+    println!("cargo:rustc-link-lib=framework=Security");
 }

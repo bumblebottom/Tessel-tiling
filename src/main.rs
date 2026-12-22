@@ -56,13 +56,15 @@ struct Daemon {
     model: model::Model,
     plat: platform::Platform,
     busy_until: f64,
+    /// The state file's contents as last written, and the login it belongs to.
     saved: String,
+    session: String,
     /// What indicators show (`tessel workspaces` without window titles); the change
     /// notification is posted when it changes. `listed_buf` is reused each pass.
     listed: String,
     listed_buf: String,
     ffm_last: Option<layout::Wid>,
-    /// A workspace switch being timed: (target, when the key was pressed or the command came).
+    /// The action being timed.
     timing: Option<Timing>,
     /// The last actions' timings, for `tessel perf`.
     perf: std::collections::VecDeque<String>,
@@ -148,6 +150,22 @@ pub fn wake_main() {
     }
 }
 
+/// The active shortcut mode's line of the `tessel workspaces` listing, if there is one.
+fn push_mode(out: &mut String) {
+    if let Some(m) = keys::mode() {
+        out.push_str("mode\t");
+        out.push_str(&m);
+        out.push('\n');
+    }
+}
+
+/// Is a saved state from another login than `session`? (One without a session line, from
+/// tessel 2.2.0 or older, or an unknown session gets the benefit of the doubt.)
+fn from_other_session(state: &str, session: &str) -> bool {
+    let saved = state.lines().find_map(|l| l.strip_prefix("session ")).unwrap_or("");
+    !saved.is_empty() && !session.is_empty() && saved != session
+}
+
 impl Daemon {
     fn pass(&mut self) {
         for w in std::mem::take(&mut *TITLES.lock().unwrap()) {
@@ -168,45 +186,61 @@ impl Daemon {
         }
         self.plat.apply(fx);
         self.report_timing();
-        let state = self.model.serialize();
-        if state != self.saved {
-            let path = state_path();
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, &state)
-                .and_then(|_| std::fs::rename(&tmp, &path))
-                .is_ok()
-            {
-                self.saved = state;
-            }
+        self.save_state();
+        self.post_changes();
+        self.schedule_pass(snap.now);
+    }
+
+    /// Write the state file if anything in it changed (a restart picks up from it).
+    fn save_state(&mut self) {
+        let state = format!("session {}\n{}", self.session, self.model.serialize());
+        if state == self.saved {
+            return;
         }
+        let path = state_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, &state)
+            .and_then(|_| std::fs::rename(&tmp, &path))
+            .is_ok()
+        {
+            self.saved = state;
+        }
+    }
+
+    /// Tell menu bar indicators when what they show has changed.
+    fn post_changes(&mut self) {
         self.model.write_signature(&mut self.listed_buf);
-        if let Some(m) = keys::mode() {
-            self.listed_buf.push_str("mode\t");
-            self.listed_buf.push_str(&m);
-            self.listed_buf.push('\n');
-        }
+        push_mode(&mut self.listed_buf);
         if self.listed_buf != self.listed {
             std::mem::swap(&mut self.listed, &mut self.listed_buf);
             platform::notify_changed();
         }
-        // next safety-net pass
+    }
+
+    /// Set the next safety-net pass, after the one whose snapshot was taken at `snap_at`.
+    fn schedule_pass(&self, snap_at: f64) {
         let t = TIMER.load(Ordering::Relaxed);
-        if t != 0 {
-            let dt = if snap.now < self.busy_until {
-                TICK_BUSY
-            } else {
-                TICK_IDLE
-            };
-            let cf_now = unsafe { CFAbsoluteTimeGetCurrent() };
-            let mut next = cf_now + dt;
-            // a window the app didn't list yet is looked up again right when it's due
-            if let Some(at) = self.plat.next_retry_at() {
-                next = next.min(cf_now + (at - ax::now()).max(0.002));
-            }
-            unsafe { CFRunLoopTimerSetNextFireDate(t as CFRunLoopTimerRef, next) };
+        if t == 0 {
+            return;
+        }
+        let now = ax::now(); // the run loop's clock
+        let mut next = now + if snap_at < self.busy_until { TICK_BUSY } else { TICK_IDLE };
+        // a window the app didn't list yet is looked up again right when it's due
+        if let Some(at) = self.plat.next_retry_at(snap_at) {
+            next = next.min(at.max(now + 0.002));
+        }
+        unsafe { CFRunLoopTimerSetNextFireDate(t as CFRunLoopTimerRef, next) };
+    }
+
+    /// Whether the config has bindings for this mode (or it's the normal one).
+    fn check_mode(&self, m: &str) -> Result<(), String> {
+        if m == keys::DEFAULT_MODE || self.model.cfg.binds.iter().any(|b| b.mode == m) {
+            Ok(())
+        } else {
+            Err(format!("no mode {m:?} in the config"))
         }
     }
 
@@ -257,11 +291,7 @@ impl Daemon {
                 let rest = line.trim_start().strip_prefix("bind").unwrap_or("").trim();
                 let b = keys::parse_bind(rest)?;
                 if let keys::Action::Mode(m) = &b.action {
-                    if m != keys::DEFAULT_MODE
-                        && !self.model.cfg.binds.iter().any(|o| o.mode == *m)
-                    {
-                        return Err(format!("no mode {m:?} in the config"));
-                    }
+                    self.check_mode(m)?;
                 }
                 let name = keys::combo_name(b.mods, &b.key);
                 keys::upsert_bind(&mut self.model.cfg.binds, b);
@@ -278,18 +308,13 @@ impl Daemon {
             }
             Some("mode") => {
                 let m = args.get(1).ok_or("mode <name|default>")?;
-                if *m != keys::DEFAULT_MODE && !self.model.cfg.binds.iter().any(|b| b.mode == *m) {
-                    return Err(format!("no mode {m:?} in the config"));
-                }
+                self.check_mode(m)?;
                 keys::set_mode(m);
                 return Ok(String::new());
             }
             Some("workspaces" | "desktops") => {
                 let mut out = self.model.listing();
-                // a shortcut mode (bind ... mode x) is active: menu bars can show it
-                if let Some(m) = keys::mode() {
-                    out += &format!("mode\t{m}\n");
-                }
+                push_mode(&mut out);
                 return Ok(out);
             }
             Some("perf") => {
@@ -321,8 +346,8 @@ impl Daemon {
         let t_snap = ax::now();
         let before = self.model.active_ws();
         let (res, fx) = self.model.command(&snap, &args, target);
-        let after = self.model.active_ws();
         if timed {
+            let after = self.model.active_ws();
             self.plat.landed.clear();
             self.timing = Some(Timing {
                 what: args.join(" "),
@@ -330,12 +355,8 @@ impl Daemon {
                 t0: started,
                 queued: t_main - started,
                 snap: t_snap - t_main,
-                decided: 0.0,
+                decided: ax::now() - t_snap,
             });
-        }
-        let t_model = ax::now();
-        if let Some(t) = self.timing.as_mut() {
-            t.decided = t_model - t_snap;
         }
         self.after(fx, &snap);
         res
@@ -713,8 +734,13 @@ fn daemon() {
     }
     apply_mouse_settings(&cfg);
     let mut m = model::Model::new(cfg);
+    let session = platform::login_session();
     if let Ok(text) = std::fs::read_to_string(state_path()) {
         m.load(&text);
+        if from_other_session(&text, &session) {
+            log("new login: keeping the workspaces' layouts, not which windows were on them");
+            m.forget_windows();
+        }
     }
     let mut plat = platform::Platform::new(ax_callback);
     unsafe { tessel_app_init(app_event) };
@@ -734,6 +760,7 @@ fn daemon() {
             plat,
             busy_until: ax::now() + 3.0,
             saved: String::new(),
+            session,
             listed: String::new(),
             listed_buf: String::new(),
             ffm_last: None,
@@ -1007,5 +1034,21 @@ fn main() {
         Some("--version") => println!("tessel {}", env!("CARGO_PKG_VERSION")),
         None | Some("-h") | Some("--help") | Some("help") => println!("{HELP}"),
         _ => std::process::exit(client(&args)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_state_belongs_to_one_login() {
+        let s = platform::login_session();
+        assert!(s.contains('/'), "{s:?}");
+        assert_eq!(s, platform::login_session());
+        assert!(!from_other_session("session A/1\nactive 1\n", "A/1"));
+        assert!(from_other_session("session A/1\nactive 1\n", "A/2"));
+        assert!(!from_other_session("active 1\n", "A/2"), "saved by 2.2.0");
+        assert!(!from_other_session("session \nactive 1\n", "A/2"));
     }
 }

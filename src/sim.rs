@@ -2814,3 +2814,72 @@ fn workspace_rule_silent_and_following_same_pass_on_two_displays() {
     assert_ne!(s.focused, Some(a));
     s.check(true);
 }
+
+/// A zoomed window already in place is raised when it's zoomed, not on every pass: after a
+/// config reload or a restart nothing needs sending, so nothing needs raising either.
+#[test]
+fn zoomed_window_in_place_is_not_raised_again_and_again() {
+    let raises = |s: &mut Sim, w: Wid| {
+        (0..50)
+            .map(|_| {
+                s.advance(0.02);
+                let snap = s.snapshot();
+                let fx = s.model.reconcile(&snap);
+                let n = fx
+                    .iter()
+                    .filter(|e| matches!(e, Effect::Raise { wid, .. } if *wid == w))
+                    .count();
+                s.apply(fx);
+                n
+            })
+            .sum::<usize>()
+    };
+    let mut s = Sim::new(Config::default());
+    s.open("kitty");
+    let b = s.open("Safari");
+    s.run(0.5);
+    s.cmd("zoom").unwrap();
+    s.run(1.0);
+    assert_eq!(raises(&mut s, b), 0, "settled");
+    // the config is saved
+    s.model.set_config(Config::default());
+    assert_eq!(raises(&mut s, b), 0, "after a reload");
+    // tessel restarts
+    let saved = s.model.serialize();
+    s.model = Model::new(Config::default());
+    s.model.load(&saved);
+    assert_eq!(raises(&mut s, b), 0, "after a restart");
+    assert_eq!(s.frame(b), s.area(), "still zoomed");
+}
+
+/// After a reboot macOS hands out the same window ids to other windows: they must not
+/// inherit the old ones' workspaces. Layouts and the workspace shown are kept.
+#[test]
+fn window_ids_from_another_login_mean_nothing() {
+    let mut s = Sim::new(cfg());
+    let a = s.open("a");
+    let b = s.open("b");
+    s.run(0.3);
+    s.cmd("float").unwrap();
+    s.cmd("send 3").unwrap();
+    s.cmd("workspace 2").unwrap();
+    s.cmd("layout stack").unwrap();
+    s.run(0.5);
+    let saved = s.model.serialize();
+    // the same ids, all other windows
+    for w in &mut s.wins {
+        w.frame = rect(200.0, 200.0, 600.0, 400.0);
+    }
+    s.model = Model::new(cfg());
+    s.model.load(&saved);
+    s.model.forget_windows();
+    s.run(1.0);
+    assert_eq!(s.model.active_ws(), 2);
+    assert_eq!(s.model.wss[&2].layout.name(), "stack");
+    for w in [a, b] {
+        assert_eq!(s.model.wins[&w].ws, 2, "opens where you are");
+        assert!(!s.model.wins[&w].floating);
+    }
+    assert!(s.model.float_override.is_empty());
+    s.check(true);
+}

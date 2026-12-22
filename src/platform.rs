@@ -23,6 +23,7 @@ extern "C" {
     fn tessel_app_name(pid: i32, buf: *mut u8, len: i32) -> i32;
     fn tessel_pid_for_bundle(bundle: *const u8) -> i32;
     fn tessel_notify_changed();
+    fn tessel_login_session(buf: *mut u8, len: i32) -> i32;
 }
 
 /// Post the "workspaces changed" distributed notification for menu bar indicators.
@@ -51,13 +52,23 @@ pub fn monitors() -> Vec<Monitor> {
         .collect()
 }
 
-pub fn app_name(pid: i32) -> String {
+/// A string the shim writes into a buffer (it returns 0 if it has none).
+fn shim_string(f: impl FnOnce(*mut u8, i32) -> i32) -> String {
     let mut buf = [0u8; 256];
-    if unsafe { tessel_app_name(pid, buf.as_mut_ptr(), buf.len() as i32) } == 0 {
+    if f(buf.as_mut_ptr(), buf.len() as i32) == 0 {
         return String::new();
     }
     let end = buf.iter().position(|&b| b == 0).unwrap_or(0);
     String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+pub fn app_name(pid: i32) -> String {
+    shim_string(|buf, len| unsafe { tessel_app_name(pid, buf, len) })
+}
+
+/// Names this login ("" if unknown). Window ids mean nothing in another one.
+pub fn login_session() -> String {
+    shim_string(|buf, len| unsafe { tessel_login_session(buf, len) })
 }
 
 // ---------------------------------------------------------------------- workers
@@ -82,6 +93,29 @@ enum FramePlan {
     PosThenSize,
     SizeThenPos,
     SizePosSize,
+}
+
+impl FramePlan {
+    /// Make the AX calls, stopping when the app is gone or doesn't answer.
+    fn run(self, el: &Cf, rect: CGRect) -> AXError {
+        let pos = || ax::set_position(el, rect.origin);
+        let size = || ax::set_size(el, rect.size);
+        let steps: &[&dyn Fn() -> AXError] = match self {
+            FramePlan::Pos => &[&pos],
+            FramePlan::Size => &[&size],
+            FramePlan::PosThenSize => &[&pos, &size],
+            FramePlan::SizeThenPos => &[&size, &pos],
+            FramePlan::SizePosSize => &[&size, &pos, &size],
+        };
+        let mut err = kAXErrorSuccess;
+        for step in steps {
+            err = step();
+            if err == kAXErrorInvalidUIElement || err == kAXErrorCannotComplete {
+                break;
+            }
+        }
+        err
+    }
 }
 
 /// Choose the minimal safe sequence of AXPosition / AXSize calls to move a window from
@@ -162,8 +196,7 @@ pub enum Msg {
     NotFound(Vec<Wid>),
     Stale(Wid),
     Title(Wid, String),
-    /// A frame job finished (or was superseded): (window, its sequence number).
-    /// A frame was applied: window, sequence number, seconds spent in AX calls.
+    /// A frame job finished: window, sequence number, seconds spent in AX calls.
     Applied(Wid, u64, f64),
 }
 
@@ -307,39 +340,8 @@ fn worker(pid: i32, rx: Receiver<Job>) {
                         post(Msg::Applied(wid, seq, 0.0));
                         continue; // the main loop notices the frame didn't land and retries
                     }
-                    let fatal =
-                        |e: AXError| e == kAXErrorInvalidUIElement || e == kAXErrorCannotComplete;
                     let t_ax = ax::now();
-                    let err = match plan {
-                        FramePlan::Pos => ax::set_position(&el, rect.origin),
-                        FramePlan::Size => ax::set_size(&el, rect.size),
-                        FramePlan::PosThenSize => {
-                            let e = ax::set_position(&el, rect.origin);
-                            if !fatal(e) {
-                                ax::set_size(&el, rect.size)
-                            } else {
-                                e
-                            }
-                        }
-                        FramePlan::SizeThenPos => {
-                            let e = ax::set_size(&el, rect.size);
-                            if !fatal(e) {
-                                ax::set_position(&el, rect.origin)
-                            } else {
-                                e
-                            }
-                        }
-                        FramePlan::SizePosSize => {
-                            let mut e = ax::set_size(&el, rect.size);
-                            if !fatal(e) {
-                                e = ax::set_position(&el, rect.origin);
-                                if !fatal(e) {
-                                    e = ax::set_size(&el, rect.size);
-                                }
-                            }
-                            e
-                        }
-                    };
+                    let err = plan.run(&el, rect);
                     if err == kAXErrorInvalidUIElement {
                         post(Msg::Stale(wid));
                     }
@@ -746,10 +748,14 @@ impl Platform {
     }
 
     /// Earliest pending resolve-retry deadline, so the timer wakes right on time.
-    pub fn next_retry_at(&self) -> Option<f64> {
+    /// Only those after the last snapshot (`after`): one already due then was either looked
+    /// up by it, or can't be for now (its app hid the window or isn't responding). That one
+    /// waits for the regular pass instead of keeping the main loop spinning.
+    pub fn next_retry_at(&self, after: f64) -> Option<f64> {
         self.not_found
             .values()
             .map(|&(at, _)| at)
+            .filter(|&at| at > after)
             .min_by(f64::total_cmp)
     }
 
@@ -1277,6 +1283,28 @@ pub fn rescue() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    extern "C" fn no_callback(
+        _o: AXObserverRef,
+        _el: AXUIElementRef,
+        _n: CFStringRef,
+        _refcon: *mut std::ffi::c_void,
+    ) {
+    }
+
+    /// A failed lookup whose window can't be retried now (hidden by its app, or the app
+    /// is not responding) must not wake the main loop over and over.
+    #[test]
+    fn overdue_retry_does_not_wake_the_main_loop() {
+        let mut p = Platform::new(no_callback);
+        let snapshot_at = 100.0;
+        p.not_found.insert(1, (99.0, 6));
+        assert_eq!(p.next_retry_at(snapshot_at), None);
+        // one that falls due after that snapshot still gets its pass on time
+        p.not_found.insert(2, (100.015, 1));
+        p.not_found.insert(3, (105.0, 6));
+        assert_eq!(p.next_retry_at(snapshot_at), Some(100.015));
+    }
 
     #[test]
     fn frame_plan_picks_minimal_safe_ax_calls() {

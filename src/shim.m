@@ -2,9 +2,11 @@
 // forwards NSWorkspace / screen notifications to Rust, and answers screen geometry.
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import <Security/AuthSession.h>
 #include <os/lock.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/sysctl.h>
 
 // Frontmost app's name, kept here so the keyboard tap thread can read it without
 // touching AppKit (app-specific key bindings).
@@ -175,6 +177,20 @@ int tessel_regular_apps(int *pids, int max) {
         }
         return n;
     }
+}
+
+// Names this login: the boot and its security session. Window ids are only valid within
+// one. Returns 1 on success.
+int tessel_login_session(char *buf, int len) {
+    char boot[64];
+    size_t n = sizeof boot;
+    SecuritySessionId id = 0;
+    SessionAttributeBits attrs = 0;
+    if (len <= 0 || sysctlbyname("kern.bootsessionuuid", boot, &n, NULL, 0) != 0
+        || SessionGetInfo(callerSecuritySession, &id, &attrs) != errSessionSuccess)
+        return 0;
+    snprintf(buf, (size_t)len, "%s/%u", boot, (unsigned)id);
+    return 1;
 }
 
 int tessel_pid_for_bundle(const char *bundle) {
