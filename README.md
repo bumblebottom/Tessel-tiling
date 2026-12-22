@@ -238,8 +238,10 @@ closed until your next login. `./install.sh --no-bar` skips it.
 
 To build your own: tessel posts the distributed notification
 `io.github.bumblebottom.tessel.changed` whenever workspaces, layouts or the windows on
-them change (not for a window's title alone). `tessel workspaces` prints a tab-separated
-listing (see `bar/main.swift`), and `tessel query --json` the full state.
+them change (not for a window's title alone), and when a shortcut mode starts or ends.
+`tessel workspaces` prints a tab-separated listing (see `bar/main.swift`): `workspace`
+and `window` lines, plus a `mode <name>` line while a mode is on. `tessel query --json`
+gives the full state.
 `contrib/swiftbar-space.sh` is a ready-made
 [SwiftBar](https://github.com/swiftbar/SwiftBar) plugin (refresh it on switch via
 `on_workspace_change open -g "swiftbar://refreshplugin?name=swiftbar-space"` or a
