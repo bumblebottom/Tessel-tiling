@@ -42,16 +42,23 @@ brew install bumblebottom/tap/tessel
 tessel setup
 ```
 
-On Apple Silicon this downloads a ready-made build; Intel Macs compile it (a minute or
-so, with Rust installed as a build dependency).
+Homebrew compiles tessel on your Mac (a minute or so, with Rust installed as a build
+dependency), or downloads a ready-made build when there is one for your macOS.
 
 `tessel setup` puts the launcher app in `/Applications/Tessel.app`, writes
 `~/.config/tessel/tesselrc` if you don't have one, and starts tessel at login
-(`tessel setup --dry-run` shows what it would do). Homebrew also installs
-[JankyBorders](https://github.com/FelixKratz/JankyBorders) for window borders: turn it
-on with `brew services start borders`. After `brew upgrade tessel`, run `tessel setup`
-again to restart the new version; your Accessibility permission carries over.
-`tessel uninstall` undoes the setup (your config is kept).
+(`tessel setup --dry-run` shows what it would do). After `brew upgrade tessel`, run
+`tessel setup` again to restart the new version; your Accessibility permission carries
+over. `tessel uninstall` undoes the setup (your config is kept).
+
+Optional: for a coloured border around windows, add
+[JankyBorders](https://github.com/FelixKratz/JankyBorders) (settings:
+`~/.config/borders/bordersrc`):
+
+```sh
+brew install felixkratz/formulae/borders
+brew services start borders
+```
 
 ### From source
 

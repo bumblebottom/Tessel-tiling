@@ -284,7 +284,7 @@ pub fn setup(dry: bool) -> i32 {
         println!("(and Input Monitoring if asked). tessel starts by itself once allowed.");
     }
     println!("Then run `tessel tour` for a walk-through, and `tessel edit` to change settings.");
-    println!("Window borders: `brew services start borders` (settings: ~/.config/borders/bordersrc).");
+    println!("Optional window borders: `brew install felixkratz/formulae/borders`, then `brew services start borders`.");
     println!("After `brew upgrade tessel`, run `tessel setup` again to restart the new version.");
     0
 }
